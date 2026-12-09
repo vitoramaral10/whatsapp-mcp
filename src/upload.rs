@@ -37,6 +37,13 @@ pub struct Uploads {
     slots: Mutex<HashMap<String, (Slot, Instant)>>,
 }
 
+/// `N` bytes from the kernel's CSPRNG.
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut raw = [0u8; N];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw).context("read /dev/urandom")?;
+    Ok(raw)
+}
+
 impl Uploads {
     pub fn new(base_url: String) -> Self {
         Self { base_url: base_url.trim_end_matches('/').to_string(), slots: Mutex::default() }
@@ -45,8 +52,7 @@ impl Uploads {
     /// Registers a slot and returns its URL. The token is the only credential,
     /// so it is 128 random bits.
     pub fn create(&self, slot: Slot) -> Result<String> {
-        let mut raw = [0u8; 16];
-        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw).context("read /dev/urandom")?;
+        let raw: [u8; 16] = random()?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut slots = self.slots.lock().unwrap();
         let now = Instant::now();

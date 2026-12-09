@@ -428,12 +428,51 @@ impl Wa {
             },
             Some(f) => self.media_message(client, text, f, voice, context).await?,
         };
-        let sent = client.send_message(to.clone(), msg.clone()).await.map_err(|e| anyhow!("Error sending message: {e}"))?;
-        // WhatsApp does not echo a sent message back, so it is recorded here or
-        // never appears in the history.
+        let id = self.deliver(client, to, &chat, msg, text).await?;
+        Ok(format!("Message sent to {recipient} (message ID: {id})"))
+    }
+
+    /// Answers a list menu (a bot's "choose an option" button) the way tapping
+    /// the option does: bots that only read the selected row ignore typed text.
+    /// The row comes from the menu as stored, so only its own options go out.
+    pub async fn select_list_option(&self, recipient: &str, menu_id: &str, row_id: &str) -> Result<String> {
+        let client = self.connected()?;
+        let to = recipient_jid(recipient)?;
+        let (chat, menu) = self.menu(recipient, menu_id).await?;
+        let title = list_row(&menu, row_id).ok_or_else(|| {
+            anyhow!("{row_id:?} is not an option of message {menu_id}; use the id in brackets after the option, from that same message")
+        })?;
+        let msg = wa::Message {
+            list_response_message: MessageField::some(wa::message::ListResponseMessage {
+                title: Some(title.to_string()),
+                list_type: Some(wa::message::list_response_message::ListType::SingleSelect),
+                single_select_reply: MessageField::some(wa::message::list_response_message::SingleSelectReply {
+                    selected_row_id: Some(row_id.to_string()),
+                }),
+                context_info: self.context_info(&chat, "", Some(menu_id))?,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let id = self.deliver(client, to, &chat, msg, title).await?;
+        Ok(format!("Option \"{title}\" chosen in {recipient} (message ID: {id})"))
+    }
+
+    /// A stored menu message, with the chat it is in as the history keys it.
+    pub async fn menu(&self, recipient: &str, menu_id: &str) -> Result<(Jid, String)> {
+        let chat = self.canonical(&recipient_jid(recipient)?).await;
+        let menu =
+            self.store.message_content(menu_id, &chat.to_string()).ok_or_else(|| anyhow!("message {menu_id} is not in this chat"))?;
+        Ok((chat, menu))
+    }
+
+    /// Sends and records the message: WhatsApp does not echo a sent message
+    /// back, so it is recorded here or never appears in the history.
+    async fn deliver(&self, client: &Client, to: Jid, chat: &Jid, msg: wa::Message, text: &str) -> Result<String> {
+        let sent = client.send_message(to, msg.clone()).await.map_err(|e| anyhow!("Error sending message: {e}"))?;
         let own = self.own_user();
         let now = Utc::now();
-        let name = self.chat_name(&chat, None).await;
+        let name = self.chat_name(chat, None).await;
         if let Err(e) = self
             .store
             .store_chat(&chat.to_string(), &name, now)
@@ -441,7 +480,7 @@ impl Wa {
         {
             warn!("failed to store sent message: {e:#}");
         }
-        Ok(format!("Message sent to {recipient} (message ID: {})", sent.message_id))
+        Ok(sent.message_id)
     }
 
     /// Rewrites the text of a message you sent; WhatsApp accepts this only in
@@ -802,6 +841,21 @@ fn stored_sender(jid: &Jid) -> String {
 }
 
 /// Stored content without the markers this server adds: what the message said.
+/// The options of a stored menu as (id, title, description): extract writes each
+/// one as "- title [id]" or "- title: description [id]".
+pub fn list_rows(menu: &str) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+    menu.lines().filter_map(|l| {
+        let (label, id) = l.strip_prefix("- ")?.strip_suffix(']')?.rsplit_once(" [")?;
+        let (title, description) = label.split_once(": ").map_or((label, None), |(t, d)| (t, Some(d)));
+        Some((id, title, description))
+    })
+}
+
+/// The title of the option with this id in a stored menu.
+fn list_row<'a>(menu: &'a str, row_id: &str) -> Option<&'a str> {
+    list_rows(menu).find(|r| r.0 == row_id).map(|r| r.1)
+}
+
 fn quotable(content: &str) -> &str {
     let mut s = content;
     while let Some(rest) = s.strip_prefix(EDITED).or_else(|| s.strip_prefix(DELETED)) {
@@ -838,6 +892,17 @@ fn print_qr(code: &str, ttl: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_rows_are_found_by_their_id_only_in_that_menu() {
+        let menu = "Escolha:\n- Agendamento de exame [a&1]\n- Resultado: laudos prontos [a&2]\nMenu";
+        assert_eq!(list_row(menu, "a&1"), Some("Agendamento de exame"));
+        assert_eq!(list_row(menu, "a&2"), Some("Resultado"));
+        assert_eq!(list_row(menu, "a"), None);
+        assert_eq!(list_row(menu, "Menu"), None);
+        let rows: Vec<_> = list_rows(menu).collect();
+        assert_eq!(rows, [("a&1", "Agendamento de exame", None), ("a&2", "Resultado", Some("laudos prontos"))]);
+    }
 
     #[test]
     fn mentions_are_phone_numbers_after_an_at() {

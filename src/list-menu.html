@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Menu do bot</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.4 system-ui, sans-serif; }
+  body { margin: 0; padding: 12px; }
+  h1 { font-size: 14px; font-weight: 600; margin: 0 0 8px; opacity: .75; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  button { width: 100%; text-align: left; padding: 10px 12px; border-radius: 10px; cursor: pointer;
+    border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: transparent; color: inherit; font: inherit; }
+  button:hover:not(:disabled), button:focus-visible { border-color: #25d366; outline: none; }
+  button:disabled { cursor: default; opacity: .5; }
+  button.chosen { opacity: 1; border-color: #25d366; background: color-mix(in srgb, #25d366 15%, transparent); }
+  small { display: block; opacity: .7; }
+  p { margin: 8px 0 0; font-size: 13px; }
+  .error { color: #d33; }
+</style>
+</head>
+<body>
+<h1 id="head">Carregando o menu…</h1>
+<ul id="options"></ul>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+"use strict";
+// MCP Apps (io.modelcontextprotocol/ui 2026-01-26): JSON-RPC with the host over postMessage.
+let nextId = 1;
+const pending = new Map();
+const host = window.parent;
+function request(method, params) {
+  const id = nextId++;
+  host.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+function notify(method, params) { host.postMessage({ jsonrpc: "2.0", method, params }, "*"); }
+const $ = (id) => document.getElementById(id);
+function say(text, error) { $("status").textContent = text; $("status").className = error ? "error" : ""; resize(); }
+function resize() {
+  notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+}
+function textOf(result) {
+  return (result && result.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+}
+
+function render(menu) {
+  const list = $("options");
+  list.replaceChildren();
+  $("head").textContent = menu.options.length ? "Escolha uma opção" : "Esta mensagem não tem opções de menu";
+  for (const option of menu.options) {
+    const button = document.createElement("button");
+    button.textContent = option.title;
+    if (option.description) {
+      const small = document.createElement("small");
+      small.textContent = option.description;
+      button.append(small);
+    }
+    button.addEventListener("click", () => choose(menu, option, button));
+    const item = document.createElement("li");
+    item.append(button);
+    list.append(item);
+  }
+  resize();
+}
+
+async function choose(menu, option, button) {
+  const buttons = [...document.querySelectorAll("button")];
+  buttons.forEach((b) => (b.disabled = true));
+  say("Enviando…");
+  try {
+    const result = await request("tools/call", {
+      name: "select_list_option",
+      arguments: { recipient: menu.recipient, message_id: menu.message_id, row_id: option.id },
+    });
+    if (result.isError) throw new Error(textOf(result) || "A escolha não foi enviada");
+    button.classList.add("chosen");
+    say("Enviado: " + option.title);
+  } catch (e) {
+    buttons.forEach((b) => (b.disabled = false));
+    say((e && e.message) || String(e), true);
+  }
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== host) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+    const { resolve, reject } = pending.get(msg.id);
+    pending.delete(msg.id);
+    msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result") {
+    const r = msg.params || {};
+    if (r.isError || !r.structuredContent) say(textOf(r) || "Menu não encontrado", true);
+    else render(r.structuredContent);
+  } else if (msg.method === "ui/notifications/tool-cancelled") {
+    say("Cancelado", true);
+  } else if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+    host.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+  }
+});
+
+request("ui/initialize", {
+  protocolVersion: "2026-01-26",
+  appInfo: { name: "whatsapp-mcp-list-menu", version: "1" },
+  appCapabilities: {},
+}).then(() => notify("ui/notifications/initialized", {}), (e) => say(e.message, true));
+</script>
+</body>
+</html>

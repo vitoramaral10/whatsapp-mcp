@@ -20,6 +20,8 @@ use rmcp::model::{
     CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult,
     ProgressNotificationParam, ProgressToken, UpdateTaskParams,
 };
+#[allow(deprecated)]
+use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, Peer, RoleServer};
@@ -66,9 +68,53 @@ pub fn client_accepts(context: &RequestContext<RoleServer>) -> bool {
 pub struct Progress {
     task: Option<TaskContext>,
     progress: Option<(Peer<RoleServer>, ProgressToken)>,
+    /// The level the request asked for in `_meta` (MCP 2026-07-28 request-scoped logging); a task
+    /// has no request stream to log on, so it never logs.
+    #[allow(deprecated)]
+    log: Option<(Peer<RoleServer>, LoggingLevel)>,
+}
+
+/// The `io.modelcontextprotocol/logLevel` a request carries: Ok(None) without one, Err when it is
+/// not a level the spec knows (the server should refuse it with -32602).
+#[allow(deprecated)]
+pub fn log_level(context: &RequestContext<RoleServer>) -> Result<Option<LoggingLevel>, ErrorData> {
+    if context.meta.get(LOG_LEVEL).is_none() {
+        return Ok(None);
+    }
+    context.meta.log_level().map(Some).ok_or_else(|| ErrorData::invalid_params(format!("{LOG_LEVEL} is not a known log level"), None))
+}
+
+const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+
+/// Syslog severity, lowest first: LoggingLevel has no order of its own.
+#[allow(deprecated)]
+fn rank(level: LoggingLevel) -> u8 {
+    use LoggingLevel::*;
+    match level {
+        Debug => 0,
+        Info => 1,
+        Notice => 2,
+        Warning => 3,
+        Error => 4,
+        Critical => 5,
+        Alert => 6,
+        Emergency => 7,
+    }
 }
 
 impl Progress {
+    /// Sends `notifications/message` on the request's own stream when the request asked for this
+    /// level or a lower one; otherwise nothing.
+    #[allow(deprecated)]
+    pub async fn log(&self, level: LoggingLevel, message: &str) {
+        if let Some((peer, min)) = &self.log
+            && rank(level) >= rank(*min)
+        {
+            let p = LoggingMessageNotificationParam::new(level, message.into()).with_logger("whatsapp-mcp");
+            let _ = peer.notify_logging_message(p).await;
+        }
+    }
+
     /// Reports that `done` of `total` is done, with a short sentence.
     pub async fn report(&self, done: f64, total: Option<f64>, message: &str) {
         if let Some(t) = &self.task {
@@ -124,7 +170,8 @@ impl Tasks {
     {
         if !client_accepts(context) {
             let progress = context.meta.get_progress_token().map(|t| (context.peer.clone(), t));
-            return work(Progress { task: None, progress }).await.into();
+            let log = log_level(context).ok().flatten().map(|l| (context.peer.clone(), l));
+            return work(Progress { task: None, progress, log }).await.into();
         }
         let Some(slot) = self.reserve() else {
             let msg = format!(
@@ -134,7 +181,7 @@ impl Tasks {
             return CallToolResult::error(vec![ContentBlock::text(msg)]).into();
         };
         let task = self.manager.spawn(self.options.clone(), |ctx| {
-            let future = work(Progress { task: Some(ctx.clone()), progress: None });
+            let future = work(Progress { task: Some(ctx.clone()), progress: None, log: None });
             Box::pin(async move {
                 let _slot = slot;
                 tokio::select! {
