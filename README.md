@@ -78,6 +78,7 @@ Clients that only speak stdio can go through [`mcp-remote`](https://www.npmjs.co
 | `WHATSAPP_MEDIA_HOST_PATH` | — | Host side of the store bind mount, so returned paths open on the host |
 | `WHATSAPP_MEDIA_MAX_INLINE_BYTES` | `8388608` | Larger media come back as a path only |
 | `WHATSAPP_READ_ONLY` | — | `true` hides every tool that writes (send, edit, delete, react, mark read) and makes `/api/send` refuse |
+| `WHATSAPP_CONFIRM_SENDS` | `true` | `false` stops asking the user (elicitation) before `send_*`, `edit_message` and `delete_message`; the client's own permissions are then the only gate |
 | `WHATSAPP_ALLOWED_CHATS` | — | `,`-separated JIDs or phone numbers: tools and the REST API read, download and send only in these chats; the history still records every chat |
 | `EMBED_URL` / `EMBED_MODEL` | — / `bge-m3` | OpenAI-compatible `/v1/embeddings` server (e.g. `llama-server --embedding`); enables the semantic half of `search_messages` |
 | `WHISPER_URL` | — | whisper.cpp server; voice notes of the last 3 days are transcribed as they arrive, and older ones when downloaded; the transcript is saved as the text of the message (`[transcription] ` prefix) so `list_messages` and `search_messages` find it |
