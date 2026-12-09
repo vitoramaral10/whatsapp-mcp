@@ -32,6 +32,8 @@ pub struct Ctx {
     pub embedder: Option<Arc<Embedder>>,
     /// Hides the send tools: whatever a message says, the model cannot answer it.
     pub read_only: bool,
+    /// Asks the user (elicitation) before sending, editing or deleting; off when the client already decided.
+    pub confirm_sends: bool,
     /// One-shot upload URLs for send_*; None when no public upload URL is set.
     pub uploads: Option<Arc<Uploads>>,
 }
@@ -886,7 +888,7 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if let Some(early) = confirmation(&request, &context) {
+        if let Some(early) = self.ctx.confirm_sends.then(|| confirmation(&request, &context)).flatten() {
             return Ok(early);
         }
         self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await
@@ -965,11 +967,25 @@ mod tests {
     use super::*;
 
     fn server(read_only: bool) -> (tempfile::TempDir, Server) {
+        server_with(read_only, true)
+    }
+
+    fn server_with(read_only: bool, confirm_sends: bool) -> (tempfile::TempDir, Server) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("messages.db")).unwrap());
         let wa = Wa::new(Arc::clone(&store), dir.path().to_path_buf());
         let uploads = Some(Arc::new(Uploads::new("http://h:8090".into())));
-        let ctx = Ctx { store, wa, paths: PathMap::default(), transcriber: None, max_inline: 0, embedder: None, read_only, uploads };
+        let ctx = Ctx {
+            store,
+            wa,
+            paths: PathMap::default(),
+            transcriber: None,
+            max_inline: 0,
+            embedder: None,
+            read_only,
+            confirm_sends,
+            uploads,
+        };
         (dir, Server::new(Arc::new(ctx)))
     }
 
@@ -1099,7 +1115,11 @@ mod tests {
         }
 
         async fn serve() -> (tempfile::TempDir, String) {
-            let (dir, srv) = server(false);
+            serve_with(true).await
+        }
+
+        async fn serve_with(confirm_sends: bool) -> (tempfile::TempDir, String) {
+            let (dir, srv) = server_with(false, confirm_sends);
             let service = StreamableHttpService::new(
                 move || Ok(srv.clone()),
                 LocalSessionManager::default().into(),
@@ -1179,6 +1199,16 @@ mod tests {
                 assert!(is_error && body.contains(REACHED), "{body}");
                 assert_eq!(u.asked.load(Ordering::SeqCst), 0);
             }
+        }
+
+        #[tokio::test]
+        async fn confirm_sends_off_never_asks() {
+            let (_dir, url) = serve_with(false).await;
+            let u = user(Some(ElicitationAction::Decline));
+            let client = connect(&url, &u, true).await;
+            let (is_error, body) = call(&client, "send_message", json!({"recipient": "5511900000001", "message": "oi"})).await;
+            assert!(is_error && body.contains(REACHED), "{body}");
+            assert_eq!(u.asked.load(Ordering::SeqCst), 0);
         }
 
         #[tokio::test]

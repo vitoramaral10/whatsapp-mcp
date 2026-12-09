@@ -123,6 +123,8 @@ async fn run() -> Result<()> {
         max_inline: env("WHATSAPP_MEDIA_MAX_INLINE_BYTES", "8388608").parse().unwrap_or(8 << 20),
         embedder,
         read_only,
+        // Off when the client already gates sends (e.g. a user who chose "always allow").
+        confirm_sends: !matches!(env("WHATSAPP_CONFIRM_SENDS", "true").to_lowercase().as_str(), "0" | "false" | "no"),
         uploads,
     });
 
