@@ -22,7 +22,10 @@ COPY --from=build /whatsapp-mcp /whatsapp-mcp
 # SQLite needs a temp dir for large sorts; scratch has none.
 COPY --from=build /scratch-tmp /tmp
 # The store is a bind mount owned by 1000:1000; media paths keep the old layout.
+# The binary listens on 127.0.0.1 by default; inside a container that is unreachable, so the
+# listeners take every interface and the published ports (127.0.0.1:8000 in the example) limit access.
 ENV WHATSAPP_STORE_DIR=/app/whatsapp-bridge/store \
+    MCP_HOST=0.0.0.0 \
     TMPDIR=/tmp \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 USER 1000:1000

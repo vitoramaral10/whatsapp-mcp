@@ -41,7 +41,8 @@ When two contacts match the name, ask the user which one before reading.
 ## Media and voice notes
 
 - `download_media` with `message_id` and `chat_jid` returns the file: pictures as an image,
-  anything else as an embedded file, and only the path when it is over the server's inline limit.
+  audio and voice notes as audio, anything else as an embedded file, and a link to the file on the
+  server's disk when it is over the server's inline limit.
 - Voice notes are transcribed as they arrive when the server has a whisper server, and the
   transcript is the message text in every listing. `download_media` on a voice note also returns
   `transcription`; `transcription_pending` means it is still running: call again in about 30

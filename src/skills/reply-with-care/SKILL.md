@@ -22,7 +22,7 @@ Every send goes out as the account owner, to real people, and cannot be taken ba
 ## Confirmation
 
 On a client that can ask its user (MCP 2026-07-28 with form elicitation), `send_message`,
-`send_file`, `send_audio_message`, `edit_message` and `delete_message` ask the user before they run,
+`send_file`, `send_audio_message`, `select_list_option`, `edit_message` and `delete_message` ask the user before they run,
 showing the recipient and the text. A refusal comes back as "O usuário não confirmou; nada foi
 enviado nem alterado": stop, and do not try again unless the user asks.
 
@@ -44,6 +44,9 @@ shows blue ticks to the other people.
   is sent yet; upload the file with the `curl -sS -T` command it returns within 15 minutes, and the
   message goes out when the upload completes. Never type a file out as `content_base64`.
 - A voice note: `send_audio_message` (MP3, AAC/M4A, WAV, FLAC, Ogg; up to 30 minutes).
+- A bot's list menu (lines like `- Agendamento de exame [id]`) that answers typed text with the
+  same menu again: `select_list_option` with the menu's message ID and the `[id]` of the option,
+  from the latest menu (bots change the ids every time).
 - The result has the new message's ID: keep it if an edit may follow.
 
 ## Fixing a message

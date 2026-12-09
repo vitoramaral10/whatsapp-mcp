@@ -6,6 +6,48 @@ and versions follow [Semantic Versioning](https://semver.org).
 ## [Unreleased]
 
 ### Added
+- MCP Apps (`io.modelcontextprotocol/ui`, 2026-01-26): new read tool `show_list_menu` returns a bot
+  list menu's options with their ids. For a client that declares `text/html;profile=mcp-app`, the
+  tool points (`_meta.ui.resourceUri`) at `ui://whatsapp-mcp/list-menu`, a self-contained screen
+  (inline script, no network) that shows the options as buttons and sends the tapped one through
+  `select_list_option`, confirmation included. Clients without MCP Apps get the plain tool. In
+  read-only mode the tool stays and the screen goes.
+- Request-scoped logging (MCP 2026-07-28, deprecated there): a `download_media` call whose `_meta`
+  carries `io.modelcontextprotocol/logLevel` gets `notifications/message` for its steps (debug: the
+  download starts; info: transcribing; warning: the download or the transcript failed) at that
+  level and above, on its own stream; without it nothing is sent, and an unknown level is refused
+  with -32602. A call that runs as a task logs nothing.
+- `completion/complete` for the prompts: `conversa` suggests up to 20 chat names matching what was
+  typed, most recently active first and only within the allowlist; `periodo` suggests `hoje`,
+  `ontem`, `esta semana` and `este mês`.
+- MCP prompts (`prompts/list`, `prompts/get`): `catch-up`, `read-chats` and `reply-with-care`, the
+  three skills as commands the user picks, each a request in Portuguese with the skill's guide
+  embedded. `reply-with-care` is absent in read-only mode. Listed with the cache hints.
+- `resources/templates/list` answers an empty list with the cache hints (public, one hour), and
+  `subscriptions/listen` is acknowledged with nothing honored instead of "method not found": nothing
+  the server lists ever changes while it runs, so there is no notification to subscribe to.
+- `tools/list`, `resources/list` and `skills/list` refuse a cursor with -32602: each list is one page
+  and the server never hands out a `nextCursor`, so any cursor is invalid; before, it was ignored
+  and the whole list came back.
+- `download_media` returns audio and voice notes as MCP `audio` blocks instead of an embedded
+  resource, and a file over the inline limit as a `resource_link` (its `file://` path, MIME type
+  and size) instead of the path alone.
+- `outputSchema` and `structuredContent` on the 15 tools that return JSON: contacts, chats, message
+  context, every send/edit/delete/react/mark-read status, `send_file`/`send_audio_message` (with the
+  upload URL fields) and `download_media`'s metadata. The text block keeps the same JSON as before;
+  lists come in it as the bare array and in `structuredContent` under `contacts` or `chats`.
+  `list_messages`, `search_messages`, `get_last_interaction` and `get_digest` still return text only.
+- Every tool has a `title` in Portuguese (e.g. `Enviar mensagem`), which clients show instead of the name.
+- `MCP_AUTH_TOKEN`: `/mcp` requires `Authorization: Bearer <token>` and answers anything else with
+  401 and `WWW-Authenticate` (RFC 6750). At least 32 characters, or the server does not start.
+  Unset, `/mcp` stays open as before and the start logs a warning. The REST API is not covered.
+- MCP 2026-07-28 `x-mcp-header`: the ten tools aimed at one chat mark `recipient` or `chat_jid`,
+  so 2026-07-28 clients also send it as the `Mcp-Param-Chat` HTTP header, for gateways that log,
+  route or limit by chat; a header that disagrees with the arguments is refused (400, `-32020`).
+  Older clients are not affected.
+- `select_list_option`: answers a bot's list menu with the option's row id, as tapping it on the
+  phone does, for bots that answer typed text with the same menu again. Asks for confirmation like
+  the other sends and is absent in read-only mode.
 - MCP 2026-07-28: a client that can ask its user (form elicitation) is asked to confirm, through
   `input_required`, before `send_message`, `send_file`, `send_audio_message`, `edit_message` and
   `delete_message`; a refusal sends nothing. Clients without elicitation, and older protocol versions,
@@ -24,6 +66,9 @@ and versions follow [Semantic Versioning](https://semver.org).
   get the same synchronous call as before.
 
 ### Changed
+- Outside Docker the listeners bind `127.0.0.1` by default instead of `0.0.0.0` (MCP 2026-07-28: a
+  local server should not take every interface); set `MCP_HOST=0.0.0.0` to reach it from other
+  machines. The Docker image sets `MCP_HOST=0.0.0.0` itself, so containers work as before.
 - Bad arguments (a malformed recipient or date, a file name without an extension) are a tool error
   with the message, like any other failure, instead of a JSON-RPC invalid_params error.
 - `rmcp` 3.10 at least.
@@ -31,6 +76,10 @@ and versions follow [Semantic Versioning](https://semver.org).
 ## [0.3.1] - 2026-11-15
 
 ### Security
+- The send confirmation is bound to the call the user saw: the question carries a `requestState`
+  sealed (HMAC-SHA256, a key per process) to the tool and its exact arguments, valid for 10 minutes
+  and redeemable once. An "accept" without it, with arguments changed since, forged or reused is
+  asked again instead of sending. Before, any `inputResponses` with an accept went through.
 - `opus` 0.4 links libopus through the maintained `opusic-sys` instead of the unmaintained `audiopus_sys`
   (RUSTSEC-2026-0150).
 

@@ -22,7 +22,7 @@ opus = "0.4"
 qrcode = { version = "0.14", default-features = false }
 # reqwest only talks plain HTTP to the whisper and embedding servers: no TLS stack.
 reqwest = { version = "0.13", default-features = false, features = ["multipart", "json"] }
-rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server"] }
+rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server", "request-state"] }
 # 0.39 shares libsqlite3-sys with whatsapp-rust's diesel store.
 rusqlite = { version = "0.39", features = ["bundled"] }
 schemars = "1"

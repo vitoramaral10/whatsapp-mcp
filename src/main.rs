@@ -7,6 +7,7 @@ mod embed;
 mod extract;
 mod mcp;
 mod media;
+mod prompts;
 mod skills;
 mod store;
 mod tasks;
@@ -22,7 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use log::{error, info, warn};
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
+use rmcp::transport::streamable_http_server::{StreamableHttpService, session::local::LocalSessionManager};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -132,14 +133,23 @@ async fn run() -> Result<()> {
     let mcp_service = StreamableHttpService::new(
         move || Ok(mcp::Server::new(Arc::clone(&mcp_ctx))),
         LocalSessionManager::default().into(),
-        // Clients may reach this behind a proxy under any host name, not only localhost.
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        mcp::http_config(&env("MCP_ALLOWED_ORIGINS", "")),
     );
-    let mcp_addr: SocketAddr = format!("{}:{}", env("MCP_HOST", "0.0.0.0"), env("MCP_PORT", "8000")).parse()?;
-    let api_host = env("WHATSAPP_API_HOST", &env("MCP_HOST", "0.0.0.0"));
+    // Localhost unless told otherwise: only /mcp can require a token. The image sets 0.0.0.0,
+    // since a container's own loopback is unreachable; the published port picks who reaches it.
+    let mcp_addr: SocketAddr = format!("{}:{}", env("MCP_HOST", "127.0.0.1"), env("MCP_PORT", "8000")).parse()?;
+    let api_host = env("WHATSAPP_API_HOST", &env("MCP_HOST", "127.0.0.1"));
     let api_addr: SocketAddr = format!("{api_host}:{}", env("WHATSAPP_API_PORT", "8080")).parse()?;
 
-    let mcp_app = Router::new().nest_service("/mcp", mcp_service);
+    let token = Some(env("MCP_AUTH_TOKEN", "")).filter(|t| !t.is_empty());
+    match &token {
+        Some(t) if t.len() < mcp::MIN_TOKEN_LEN => {
+            anyhow::bail!("MCP_AUTH_TOKEN has {} characters; use at least {} (e.g. openssl rand -hex 32)", t.len(), mcp::MIN_TOKEN_LEN)
+        }
+        Some(_) => info!("MCP requires the bearer token from MCP_AUTH_TOKEN"),
+        None => warn!("MCP_AUTH_TOKEN is not set: anyone who reaches the MCP port can read the history and send as this account"),
+    }
+    let mcp_app = mcp::require_bearer(Router::new().nest_service("/mcp", mcp_service), token);
     let api_app = Router::new().route("/api/send", post(api_send)).route("/api/download", post(api_download)).with_state(Arc::clone(&ctx));
 
     info!("MCP on http://{mcp_addr}/mcp, REST API on http://{api_addr}/api");
@@ -151,7 +161,7 @@ async fn run() -> Result<()> {
             return std::future::pending::<Result<()>>().await;
         }
         let addr: SocketAddr =
-            format!("{}:{}", env("WHATSAPP_UPLOAD_HOST", &env("MCP_HOST", "0.0.0.0")), env("WHATSAPP_UPLOAD_PORT", "8090")).parse()?;
+            format!("{}:{}", env("WHATSAPP_UPLOAD_HOST", &env("MCP_HOST", "127.0.0.1")), env("WHATSAPP_UPLOAD_PORT", "8090")).parse()?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
         info!("upload URLs on http://{addr}/upload, handed out as {}/upload", env("WHATSAPP_UPLOAD_URL", "").trim_end_matches('/'));
         axum::serve(listener, upload::router(Arc::clone(&ctx))).await.context("upload server stopped")

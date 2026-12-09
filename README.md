@@ -69,14 +69,16 @@ Clients that only speak stdio can go through [`mcp-remote`](https://www.npmjs.co
 | `WHATSAPP_STORE_DIR` | `/app/whatsapp-bridge/store` | History (`messages.db`), session (`whatsapp-rs.db`), downloaded media |
 | `WHATSAPP_SESSION_DB` | `whatsapp-rs.db` | Session file name inside the store |
 | `WHATSAPP_PAIR_PHONE` | — | Pair with a code instead of a QR |
-| `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8000` | MCP listener |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `8000` | MCP listener; also the default host of the REST API and upload listeners. The Docker image sets `0.0.0.0`, and the published port decides who reaches it |
+| `MCP_AUTH_TOKEN` | — | Bearer token `/mcp` requires (`Authorization: Bearer <token>`), at least 32 characters (`openssl rand -hex 32`); a request without it gets a 401. Unset leaves `/mcp` open. The REST API is not covered |
+| `MCP_ALLOWED_ORIGINS` | — | `,`-separated browser origins allowed on `/mcp` (e.g. `https://app.example.com,http://localhost:*`); a request with any other `Origin` gets a 403. Clients outside a browser send none and are not affected |
 | `WHATSAPP_API_HOST` / `WHATSAPP_API_PORT` | `MCP_HOST` / `8080` | REST API listener |
 | `WHATSAPP_SEND_DIRS` | store dir | `:`-separated directories `send_file` and `/api/send` may read from; databases and files in the store root are always refused |
 | `WHATSAPP_ATTACHMENT_DIR` | unset | Directory the Google Workspace MCP saves attachments to (its `WORKSPACE_ATTACHMENT_DIR`, shared with this container and inside a send dir): `send_file` then takes its `…/attachments/<id>` download URLs as `media_path` |
 | `WHATSAPP_UPLOAD_URL` | — | Public base URL of the upload listener (e.g. `http://homelab:8090`); turns on `return_upload_url` in `send_file` and `send_audio_message` |
 | `WHATSAPP_UPLOAD_HOST` / `WHATSAPP_UPLOAD_PORT` | `MCP_HOST` / `8090` | Upload listener; it serves only `PUT /upload/<token>` and starts only with `WHATSAPP_UPLOAD_URL` set |
 | `WHATSAPP_MEDIA_HOST_PATH` | — | Host side of the store bind mount, so returned paths open on the host |
-| `WHATSAPP_MEDIA_MAX_INLINE_BYTES` | `8388608` | Larger media come back as a path only |
+| `WHATSAPP_MEDIA_MAX_INLINE_BYTES` | `8388608` | Larger media come back as a `resource_link` to the file instead of inline |
 | `WHATSAPP_READ_ONLY` | — | `true` hides every tool that writes (send, edit, delete, react, mark read) and makes `/api/send` refuse |
 | `WHATSAPP_CONFIRM_SENDS` | `true` | `false` stops asking the user (elicitation) before `send_*`, `edit_message` and `delete_message`; the client's own permissions are then the only gate |
 | `WHATSAPP_ALLOWED_CHATS` | — | `,`-separated JIDs or phone numbers: tools and the REST API read, download and send only in these chats; the history still records every chat |
@@ -107,15 +109,21 @@ deployments keep working.
 - **get_digest**: a period chat by chat, busiest first, with message and unread counts and the
   latest messages in order, for "what happened today" summaries
 - **send_reaction**: an emoji on a message (empty removes it)
+- **select_list_option**: choose an option of a bot's list menu, as tapping it does (bots that ignore typed text)
+- **show_list_menu**: a bot's list menu options with their ids; in hosts that draw MCP Apps, a screen with one button per option
 - **mark_chat_read**: read receipts for the unread messages and the chat read on the phone
 - **edit_message**, **delete_message**: rewrite (text only, within WhatsApp's ~15 min window)
   or delete for everyone a message you sent
-- **download_media**: the file itself (image block or embedded resource) plus metadata; voice
+- **download_media**: the file itself (image, audio or embedded resource block; a `resource_link` when too big) plus metadata; voice
   notes also carry `transcription`, or `transcription_pending` while whisper is still running.
   A client that accepts MCP tasks gets a task instead, which waits for the transcript
 
 Clients that support MCP skills also get three guides from the server: `read-chats`, `catch-up`
 and `reply-with-care`.
+The same three are MCP prompts the user can pick (in Claude Code, `/mcp__whatsapp__catch-up` and
+so on): `catch-up` (`periodo`), `read-chats` (`conversa`, `assunto`) and `reply-with-care`
+(`conversa`, `pedido`; absent in read-only mode), each a request with the guide attached. While the user types, `conversa` suggests chat names
+(most recently active first, within `WHATSAPP_ALLOWED_CHATS`) and `periodo` the usual periods.
 
 A client on another machine has no path in the send dirs, and a model cannot type a PDF out as
 base64. With `return_upload_url: true` (and `WHATSAPP_UPLOAD_URL` set) the send tools send
@@ -152,10 +160,13 @@ Both answer `{"success": bool, "message": string}`; `/api/download` adds `filena
 
 ## Security
 
-- **Neither the MCP endpoint nor the REST API has authentication.** Anyone who can reach port
-  8000 can read your whole history and send as you; anyone who can reach 8080 can send. Publish
-  the ports on `127.0.0.1` only, keep them on a private container network, or put an
-  authenticating reverse proxy in front.
+- **Set `MCP_AUTH_TOKEN`.** Without it anyone who can reach port 8000 can read your whole history
+  and send as you; with it, clients send `Authorization: Bearer <token>` (in Claude Code:
+  `claude mcp add --transport http whatsapp http://127.0.0.1:8000/mcp --header "Authorization: Bearer <token>"`).
+  It is one shared token, not OAuth.
+- **The REST API has no authentication**: anyone who can reach port 8080 can send. Publish the
+  ports on `127.0.0.1` only, keep them on a private container network, or put an authenticating
+  reverse proxy in front.
 - The store holds the session keys: whoever has a copy is logged in as you. The server creates
   it with mode `700`/`600`; keep backups encrypted.
 - To limit what a prompt-injected agent can do, combine `WHATSAPP_READ_ONLY=true` with

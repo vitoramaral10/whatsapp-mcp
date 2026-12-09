@@ -126,7 +126,7 @@ pub struct Media {
     pub file_length: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Message {
     pub timestamp: String,
     pub sender: String,
@@ -138,7 +138,7 @@ pub struct Message {
     pub media_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Chat {
     pub jid: String,
     pub name: Option<String>,
@@ -150,14 +150,14 @@ pub struct Chat {
     pub unread_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct Contact {
     pub phone_number: String,
     pub name: String,
     pub jid: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct MessageContext {
     pub message: Message,
     pub before: Vec<Message>,
