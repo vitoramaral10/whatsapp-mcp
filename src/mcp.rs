@@ -156,6 +156,24 @@ fn draws_apps(context: &RequestContext<RoleServer>) -> bool {
         .unwrap_or(false)
 }
 
+/// New messages from others, in every chat the server may read. Subscribe to hear of each one.
+const INBOX: &str = "whatsapp://inbox";
+/// One chat's messages: this prefix and the chat JID.
+const CHAT_PREFIX: &str = "whatsapp://chat/";
+/// How many recent messages reading a message resource returns.
+const RESOURCE_MESSAGES: u32 = 20;
+
+fn inbox_resource() -> Resource {
+    Resource::new(INBOX, "inbox")
+        .with_description("The latest WhatsApp messages across chats. Subscribe to be told when someone sends a new one.")
+        .with_mime_type("text/plain")
+}
+
+/// The subscribable URIs of a request: the inbox, and chat URIs for chats the server may read.
+fn subscribable(store: &Store, uri: &str) -> bool {
+    uri == INBOX || uri.strip_prefix(CHAT_PREFIX).is_some_and(|jid| !jid.is_empty() && store.allowed(jid))
+}
+
 fn list_menu_resource() -> Resource {
     Resource::new(LIST_MENU_UI, "list-menu")
         .with_description("Screen with a bot's list menu options as buttons; tapping one calls select_list_option")
@@ -998,6 +1016,20 @@ fn file_link(host_path: &str, mime: &str, size: u64) -> ContentBlock {
 }
 
 impl Server {
+    /// The inbox or a chat as text, newest last; `None` for a URI that names neither.
+    fn read_messages(&self, uri: &str) -> Result<Option<ReadResourceResult>, ErrorData> {
+        let chat_jid = match uri.strip_prefix(CHAT_PREFIX) {
+            _ if uri == INBOX => None,
+            Some(jid) if subscribable(&self.ctx.store, uri) => Some(jid.to_string()),
+            _ => return Ok(None),
+        };
+        let filter = MessageFilter { chat_jid, limit: RESOURCE_MESSAGES, ..Default::default() };
+        let mut found = self.ctx.store.list_messages(&filter).map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
+        found.reverse();
+        let body = format_messages(&self.ctx.store, &found);
+        Ok(Some(ReadResourceResult::new(vec![ResourceContents::text(body, uri).with_mime_type("text/plain")])))
+    }
+
     /// Checks a recipient: malformed or outside the allowlist, a tool error.
     fn allowed_recipient(&self, recipient: &str) -> Result<(), Fail> {
         let jid = crate::wa::recipient_jid(recipient).map_err(invalid)?;
@@ -1337,7 +1369,7 @@ impl ServerHandler for Server {
         Ok(SKILLS.get(&request.uri)?.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public))
     }
 
-    /// The only resources are the skill files; no account data is served as a resource.
+    /// The skill files, the list menu screen and the inbox; each chat is the `whatsapp://chat/{jid}` template.
     async fn list_resources(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -1348,6 +1380,7 @@ impl ServerHandler for Server {
         if !self.ctx.read_only {
             resources.push(list_menu_resource());
         }
+        resources.push(inbox_resource());
         let mut result = ListResourcesResult::with_all_items(resources);
         if modern(&context) {
             result = result.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public);
@@ -1355,26 +1388,55 @@ impl ServerHandler for Server {
         Ok(result)
     }
 
-    /// No templates: the skill files are the only resources and each has its own URI. Answered
-    /// anyway, with the cache hints rmcp's empty default leaves out.
+    /// One template: a chat's latest messages, subscribable like the inbox.
     async fn list_resource_templates(
         &self,
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         single_page(request)?;
-        let mut result = ListResourceTemplatesResult::default();
+        let chat = ResourceTemplate::new(format!("{CHAT_PREFIX}{{jid}}"), "chat")
+            .with_description("The latest messages of one WhatsApp chat (its JID, as list_chats gives it). Subscribe to be told when someone sends a new one.")
+            .with_mime_type("text/plain");
+        let mut result = ListResourceTemplatesResult::with_all_items(vec![chat]);
         if modern(&context) {
             result = result.with_ttl_ms(STATIC_TTL_MS).with_cache_scope(CacheScope::Public);
         }
         Ok(result)
     }
 
-    /// `subscriptions/listen` is acknowledged with nothing honored: the tool, resource and skill
-    /// lists change only with a release and the skill files never change, so there is no
-    /// notification to send. The stream then stays open until the client closes it.
-    fn accepted_subscription_filter(&self, _requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
-        Some(SubscriptionFilter::new())
+    /// Only message resources are honored: the lists change only with a release, so there is no
+    /// list_changed to send. A chat outside the allowlist is dropped from the acknowledgment.
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        let uris = requested.resource_subscriptions.iter().flatten().filter(|u| subscribable(&self.ctx.store, u));
+        Some(SubscriptionFilter::builder().resource_subscriptions(uris.cloned()).build())
+    }
+
+    /// Sends `resources/updated` for the inbox and for the chat each time someone else's message arrives.
+    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+        let uris = context.accepted().resource_subscriptions.clone().unwrap_or_default();
+        if uris.is_empty() {
+            context.cancelled().await;
+            return Ok(());
+        }
+        let mut incoming = self.ctx.wa.incoming.subscribe();
+        loop {
+            let chats = tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                got = incoming.recv() => match got {
+                    Ok(jid) => Some(jid),
+                    // Messages were missed: every subscribed resource may have changed.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+            };
+            for uri in &uris {
+                let hit = uri == INBOX || chats.as_deref().is_none_or(|jid| uri.strip_prefix(CHAT_PREFIX) == Some(jid));
+                if hit && context.sink().notify_resource_updated(uri.as_str()).await.is_err() {
+                    return Ok(()); // the client went away
+                }
+            }
+        }
     }
 
     async fn read_resource(
@@ -1386,6 +1448,11 @@ impl ServerHandler for Server {
             // Inline script and style only, no network: the default MCP Apps CSP is enough.
             ReadResourceResult::new(vec![ResourceContents::text(LIST_MENU_HTML, LIST_MENU_UI).with_mime_type(UI_MIME)])
         });
+        if let Some(result) = self.read_messages(&request.uri)? {
+            // Changes with every message and is account data: never cached for anyone else.
+            let result = if modern(&context) { result.with_ttl_ms(0).with_cache_scope(CacheScope::Private) } else { result };
+            return Ok(result.into());
+        }
         let mut result = ui
             .or_else(|| SKILLS.read(&request.uri))
             .ok_or_else(|| ErrorData::resource_not_found(format!("unknown resource: {}", request.uri), None))?;
@@ -1415,6 +1482,7 @@ impl ServerHandler for Server {
             .enable_completions()
             .enable_logging()
             .enable_resources()
+            .enable_resources_subscribe()
             .enable_tasks()
             .enable_skills()
             .build();
@@ -1790,6 +1858,58 @@ mod tests {
             assert_eq!(u.asked.load(Ordering::SeqCst), 0);
         }
 
+        #[tokio::test]
+        async fn a_new_message_updates_the_inbox_and_its_chat_for_listeners() {
+            let (_dir, srv) = server_with(false, true);
+            let ctx = Arc::clone(&srv.ctx);
+            let service = StreamableHttpService::new(move || Ok(srv.clone()), LocalSessionManager::default().into(), http_config(""));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            tokio::spawn(axum::serve(listener, axum::Router::new().nest_service("/mcp", service)).into_future());
+            let client = connect(&url, &user(None), true).await;
+            assert!(client.list_resources(None).await.unwrap().resources.iter().any(|r| r.uri == INBOX));
+
+            let (ana, bia) = ("5511900000001@s.whatsapp.net", "5511900000002@s.whatsapp.net");
+            let (ana_uri, bia_uri) = (format!("{CHAT_PREFIX}{ana}"), format!("{CHAT_PREFIX}{bia}"));
+            let now = chrono::Utc::now();
+            ctx.store.store_chat(ana, "Ana", now).unwrap();
+            ctx.store.store_message("A", ana, "5511900000001", "oi, tudo bem?", now, false, &Default::default()).unwrap();
+
+            let asked = [INBOX.to_string(), ana_uri.clone(), bia_uri.clone(), "file:///etc/passwd".into(), CHAT_PREFIX.into()];
+            let asked = SubscriptionFilter::builder().resource_subscriptions(asked).tools_list_changed().build();
+            let mut sub = tokio::time::timeout(std::time::Duration::from_secs(5), client.listen(asked)).await.expect("no ack").unwrap();
+            let honored = [INBOX.to_string(), ana_uri.clone(), bia_uri.clone()];
+            assert_eq!(sub.acknowledged(), &SubscriptionFilter::builder().resource_subscriptions(honored).build());
+
+            let mut next = async || {
+                let n = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next()).await.expect("no update").unwrap().unwrap();
+                let ServerNotification::ResourceUpdatedNotification(n) = n else { panic!("{n:?}") };
+                n.params.uri
+            };
+            ctx.wa.incoming.send(ana.into()).unwrap();
+            assert_eq!([next().await, next().await], [INBOX.to_string(), ana_uri.clone()]);
+            ctx.wa.incoming.send(bia.into()).unwrap();
+            assert_eq!([next().await, next().await], [INBOX.to_string(), bia_uri]);
+
+            let read = client.read_resource(ReadResourceRequestParams::new(&ana_uri)).await.unwrap();
+            let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else { panic!() };
+            assert!(text.contains("oi, tudo bem?"), "{text}");
+            assert_eq!((read.ttl_ms, read.cache_scope), (Some(0), Some(CacheScope::Private)));
+            let read = client.read_resource(ReadResourceRequestParams::new(INBOX)).await.unwrap();
+            let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else { panic!() };
+            assert!(text.contains("oi, tudo bem?"), "{text}");
+            assert!(client.read_resource(ReadResourceRequestParams::new(CHAT_PREFIX)).await.is_err());
+        }
+
+        #[test]
+        fn only_allowed_chats_are_subscribable() {
+            let (_dir, srv) = server(false);
+            srv.ctx.store.restrict(&["1@s.whatsapp.net".into()]).unwrap();
+            let ok = |u: &str| subscribable(&srv.ctx.store, u);
+            assert!(ok(INBOX) && ok("whatsapp://chat/1@s.whatsapp.net"));
+            assert!(!ok("whatsapp://chat/2@s.whatsapp.net") && !ok(CHAT_PREFIX) && !ok("skill://x"));
+        }
+
         async fn listed_next_cursor_is_none(client: &RunningService<RoleClient, User>) -> bool {
             client.list_tools(None).await.unwrap().next_cursor.is_none() && client.list_resources(None).await.unwrap().next_cursor.is_none()
         }
@@ -1829,11 +1949,12 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn templates_are_an_empty_cacheable_list_and_listen_honors_nothing() {
+        async fn templates_are_one_cacheable_chat_and_listen_honors_no_list_change() {
             let (_dir, url) = serve().await;
             let client = connect(&url, &user(None), true).await;
             let t = client.list_resource_templates(None).await.unwrap();
-            assert!(t.resource_templates.is_empty() && t.next_cursor.is_none());
+            let uris: Vec<&str> = t.resource_templates.iter().map(|t| t.uri_template.as_str()).collect();
+            assert!(uris == ["whatsapp://chat/{jid}"] && t.next_cursor.is_none(), "{uris:?}");
             assert_eq!((t.ttl_ms, t.cache_scope), (Some(STATIC_TTL_MS), Some(CacheScope::Public)));
             let asked = SubscriptionFilter::builder().tools_list_changed().resources_list_changed().build();
             let sub = tokio::time::timeout(std::time::Duration::from_secs(5), client.listen(asked)).await.expect("no ack").unwrap();
