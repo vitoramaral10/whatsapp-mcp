@@ -22,11 +22,19 @@ pub struct Wa {
     client: OnceLock<Arc<Client>>,
     /// Groups whose subject was already asked for this run.
     groups_tried: Mutex<HashSet<String>>,
+    /// The chat JID of each live message someone else sent, for the MCP resource subscriptions.
+    pub incoming: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Wa {
     pub fn new(store: Arc<Store>, store_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self { store, store_dir, client: OnceLock::new(), groups_tried: Mutex::new(HashSet::new()) })
+        Arc::new(Self {
+            store,
+            store_dir,
+            client: OnceLock::new(),
+            groups_tried: Mutex::new(HashSet::new()),
+            incoming: tokio::sync::broadcast::channel(256).0,
+        })
     }
 
     fn client(&self) -> Result<&Arc<Client>> {
@@ -208,6 +216,10 @@ impl Wa {
             return self.apply(change, &info.id, &chat_jid, &sender, info.timestamp, info.source.is_from_me);
         }
         self.store.store_message(&info.id, &chat_jid, &sender, &content, info.timestamp, info.source.is_from_me, &media)?;
+        if !info.source.is_from_me && chat_jid != "status@broadcast" && self.store.allowed(&chat_jid) {
+            // No receiver (nobody subscribed) is the usual case, not an error.
+            let _ = self.incoming.send(chat_jid.clone());
+        }
         let dir = if info.source.is_from_me { "→" } else { "←" };
         if media.kind.is_empty() {
             info!("{dir} {sender}: {content}");

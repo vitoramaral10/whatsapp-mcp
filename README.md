@@ -125,6 +125,12 @@ so on): `catch-up` (`periodo`), `read-chats` (`conversa`, `assunto`) and `reply-
 (`conversa`, `pedido`; absent in read-only mode), each a request with the guide attached. While the user types, `conversa` suggests chat names
 (most recently active first, within `WHATSAPP_ALLOWED_CHATS`) and `periodo` the usual periods.
 
+New messages are resources a client can subscribe to (MCP 2026-07-28 `subscriptions/listen`):
+`whatsapp://inbox` for every chat and `whatsapp://chat/{jid}` for one, each read as its latest 20
+messages. When someone else's message arrives, the server sends `notifications/resources/updated`
+for the inbox and for that chat, so the client hears of it without polling. Chats outside
+`WHATSAPP_ALLOWED_CHATS` are neither readable nor subscribable, and the history sync sends nothing.
+
 A client on another machine has no path in the send dirs, and a model cannot type a PDF out as
 base64. With `return_upload_url: true` (and `WHATSAPP_UPLOAD_URL` set) the send tools send
 nothing yet and return a one-shot `upload_url`; the client runs `curl -sS -T <file> '<upload_url>'`
