@@ -260,6 +260,15 @@ enum SortBy {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct PairArgs {
+    /// Your own WhatsApp number with the country code, digits only (e.g. 5543999999999). Given, the
+    /// reply is an 8-character code to type on the phone instead of a QR code: the way to pair when
+    /// this conversation is on the same phone's screen. Omitted, the reply is the QR code as an image.
+    #[serde(default)]
+    phone_number: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct QueryArgs {
     /// Search term to match against contact names or phone numbers
     query: String,
@@ -586,6 +595,8 @@ impl Server {
                 "send_reaction",
                 "mark_chat_read",
                 "select_list_option",
+                // Changes the session: in read-only mode pairing stays with the operator (log or WHATSAPP_PAIR_PHONE).
+                "pair",
             ] {
                 tool_router.remove_route(name);
             }
@@ -903,6 +914,15 @@ impl Server {
     }
 
     #[tool(
+        title = "Parear o WhatsApp",
+        description = "Link this server to WhatsApp as a linked device, or say that it already is.\n\nAlready paired: changes nothing and says so. Not paired: returns the current pairing QR code as an image (scan it in WhatsApp → Linked devices → Link a device; each code lasts about 20 s, call again for the next one), or, with phone_number, an 8-character code to type after choosing 'Link with phone number instead'. Logged out by WhatsApp: sets the dead session aside (kept on disk, not deleted) and starts a new one first.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = true)
+    )]
+    async fn pair(&self, Parameters(a): Parameters<PairArgs>) -> R {
+        pair(&self.ctx.wa, a.phone_number.filter(|p| !p.trim().is_empty()), PAIR_WAIT).await
+    }
+
+    #[tool(
         title = "Baixar mídia",
         output_schema = schema::<Download>(),
         description = "Download media from a WhatsApp message and return its content.\n\nReturns a JSON text block with success status, message, file_path, mime_type and size_bytes (plus transcription, transcription_pending or transcription_error for audio), followed by the file itself: an image block for pictures, an audio block for audio and voice notes, an embedded resource (base64 blob) for everything else. Files over the inline limit come back as a resource_link to the file on the server's disk instead. A client that accepts MCP tasks gets a task, which waits for the transcript instead of returning transcription_pending.",
@@ -918,6 +938,62 @@ impl Server {
                 fetch_media(&ctx, a, wait_for_transcript, progress).await.unwrap_or_else(Fail::into_result)
             })
             .await
+    }
+}
+
+/// How long pair waits for WhatsApp to offer a QR code, before and after asking for a new connection.
+const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// The pair tool's work, apart from the server for the tests.
+async fn pair(wa: &Wa, phone: Option<String>, wait: std::time::Duration) -> R {
+    use crate::wa::PairState;
+    if let PairState::Paired { connected, phone } = wa.pair_state() {
+        let how = if connected { "" } else { " (reconnecting right now)" };
+        return text(format!(
+            "Already paired as +{phone}{how}. Nothing was changed. To link this server again, first remove it on the phone (WhatsApp → Linked devices), then call pair."
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match wa.pair_state() {
+            PairState::Paired { phone, .. } => return text(format!("Paired as +{phone}.")),
+            PairState::CodePending { .. } | PairState::WaitingQr { .. } if phone.is_some() => {
+                let (code, valid_for) = wa.pair_code(phone.as_deref().unwrap_or_default()).await?;
+                let shown = if code.len() == 8 { format!("{}-{}", &code[..4], &code[4..]) } else { code };
+                return text(format!(
+                    "Pairing code: {shown} (valid {} s)\nOn the phone: WhatsApp → Linked devices → Link a device → Link with phone number instead, and type the code.",
+                    valid_for.as_secs()
+                ));
+            }
+            // Too close to expiring to scan: the next code comes within a second or two.
+            PairState::WaitingQr { code, valid_for } if valid_for >= std::time::Duration::from_secs(5) => {
+                let png = crate::qr::png(&code)?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+                return Ok(CallToolResult::success(vec![
+                    ContentBlock::text(format!(
+                        "Scan within {} s: WhatsApp → Linked devices → Link a device. Expired? Call pair again for the next code. On this same phone? Call pair with phone_number instead.",
+                        valid_for.as_secs()
+                    )),
+                    ContentBlock::image(b64, "image/png"),
+                ]));
+            }
+            PairState::CodePending { code, valid_for } => {
+                return text(format!(
+                    "A pairing code is pending: {code} (valid {} s). Type it on the phone, or call pair again once it expires for a QR code.",
+                    valid_for.as_secs()
+                ));
+            }
+            // Logged out (set aside first), stopped, or out of QR codes: a new client. Claimed
+            // atomically, so concurrent calls start one; the others just wait for its code.
+            PairState::LoggedOut | PairState::Stopped | PairState::QrExpired => {
+                wa.claim_restart();
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return fail("WhatsApp has not offered a QR code yet: the server is still connecting. Try pair again in a minute.");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
 }
 
@@ -1537,7 +1613,7 @@ mod tests {
         };
         let (_a, full) = server(false);
         let (_b, ro) = server(true);
-        assert_eq!(names(&full).len(), 20);
+        assert_eq!(names(&full).len(), 21);
         assert!(names(&full).contains(&"search_messages".to_string()));
         let hidden: Vec<String> = names(&full).into_iter().filter(|n| !names(&ro).contains(n)).collect();
         assert_eq!(
@@ -1546,6 +1622,7 @@ mod tests {
                 "delete_message",
                 "edit_message",
                 "mark_chat_read",
+                "pair",
                 "select_list_option",
                 "send_audio_message",
                 "send_file",
@@ -1553,6 +1630,83 @@ mod tests {
                 "send_reaction"
             ]
         );
+    }
+
+    mod pair_tool {
+        use super::*;
+        use std::time::Duration;
+
+        fn wa() -> (tempfile::TempDir, Arc<Wa>) {
+            let (dir, srv) = server(false);
+            (dir, Arc::clone(&srv.ctx.wa))
+        }
+
+        fn texts(r: &CallToolResult) -> String {
+            r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect()
+        }
+
+        /// The restart signal is a stored permit: it was sent if it completes at once.
+        async fn restart_requested(wa: &Wa) -> bool {
+            tokio::time::timeout(Duration::from_millis(50), wa.restart.notified()).await.is_ok()
+        }
+
+        #[tokio::test]
+        async fn a_qr_code_on_offer_comes_back_as_a_png() {
+            let (_d, wa) = wa();
+            wa.set_pairing_for_test(Some(("2@abc,def,ghi,9", Duration::from_secs(20))), false, false);
+            let r = pair(&wa, None, Duration::from_millis(100)).await.unwrap();
+            assert!(texts(&r).contains("Linked devices"), "{}", texts(&r));
+            let img = r.content.iter().find_map(|c| c.as_image()).expect("an image block");
+            assert_eq!(img.mime_type, "image/png");
+            let png = base64::engine::general_purpose::STANDARD.decode(&img.data).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(!restart_requested(&wa).await, "nothing to restart while a code is on offer");
+        }
+
+        #[tokio::test]
+        async fn a_code_about_to_expire_is_not_handed_out() {
+            let (_d, wa) = wa();
+            wa.set_pairing_for_test(Some(("2@abc,def,ghi,9", Duration::from_secs(2))), false, false);
+            assert!(pair(&wa, None, Duration::from_millis(100)).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_logged_out_session_is_set_aside_and_restarted_once() {
+            let (_d, wa) = wa();
+            wa.set_pairing_for_test(None, true, true);
+            // No supervisor here to start a client: the call times out after asking.
+            let (a, b) = tokio::join!(pair(&wa, None, Duration::from_millis(100)), pair(&wa, None, Duration::from_millis(100)));
+            assert!(a.is_err() && b.is_err());
+            assert!(restart_requested(&wa).await);
+            assert!(!restart_requested(&wa).await, "two callers, one restart");
+            assert!(wa.take_archive_request(), "the dead session is archived");
+        }
+
+        #[tokio::test]
+        async fn a_client_stopped_without_logout_restarts_and_keeps_its_session() {
+            let (_d, wa) = wa();
+            wa.set_pairing_for_test(None, false, true);
+            assert!(pair(&wa, None, Duration::from_millis(100)).await.is_err());
+            assert!(restart_requested(&wa).await);
+            assert!(!wa.take_archive_request());
+        }
+
+        #[tokio::test]
+        async fn expired_codes_get_a_new_connection_without_archiving() {
+            let (_d, wa) = wa();
+            wa.set_pairing_for_test(Some(("2@old,9", Duration::ZERO)), false, false);
+            assert!(pair(&wa, None, Duration::from_millis(100)).await.is_err());
+            assert!(restart_requested(&wa).await);
+            assert!(!wa.take_archive_request(), "an unpaired session is kept");
+        }
+
+        #[tokio::test]
+        async fn a_client_still_connecting_is_never_restarted() {
+            let (_d, wa) = wa();
+            let Err(Fail::Tool(msg)) = pair(&wa, None, Duration::from_millis(100)).await else { panic!("should time out") };
+            assert!(msg.contains("still connecting"), "{msg}");
+            assert!(!restart_requested(&wa).await);
+        }
     }
 
     #[test]
