@@ -39,9 +39,13 @@ mkdir -p store && sudo chown 1000:1000 store   # the image runs as 1000:1000
 docker run -it -v "$PWD/store:/app/whatsapp-bridge/store" -p 127.0.0.1:8000:8000 whatsapp-mcp
 ```
 
-`-it` is needed on the first start only: it prints a QR code to scan in WhatsApp → *Linked
-devices*. To pair from the phone alone, set `WHATSAPP_PAIR_PHONE` to your number (country code,
-digits only) and type the printed 8-character code under *Link with phone number* instead.
+To pair, call the **pair** tool from any MCP client: it returns the QR code as an image to scan in
+WhatsApp → *Linked devices*, or, with `phone_number`, an 8-character code to type under *Link with
+phone number* (the way to go when the client runs on the same phone). The QR code is also printed
+to the log (`docker logs`), and `WHATSAPP_PAIR_PHONE` (country code, digits only) still asks for a
+code at startup. When WhatsApp logs the device out, `pair` sets the dead session aside and starts a
+new one; when the client stopped for another reason (replaced by another session, out of QR codes)
+it starts a new client on the same session. The container keeps running throughout.
 
 A [`docker-compose.example.yml`](docker-compose.example.yml) and an [`.env.example`](.env.example)
 show a hardened setup (read-only root filesystem, no capabilities, ports on localhost only).
@@ -84,6 +88,7 @@ Clients that only speak stdio can go through [`mcp-remote`](https://www.npmjs.co
 | `WHATSAPP_ALLOWED_CHATS` | — | `,`-separated JIDs or phone numbers: tools and the REST API read, download and send only in these chats; the history still records every chat |
 | `EMBED_URL` / `EMBED_MODEL` | — / `bge-m3` | OpenAI-compatible `/v1/embeddings` server (e.g. `llama-server --embedding`); enables the semantic half of `search_messages` |
 | `WHISPER_URL` | — | whisper.cpp server; voice notes of the last 3 days are transcribed as they arrive, and older ones when downloaded; the transcript is saved as the text of the message (`[transcription] ` prefix) so `list_messages` and `search_messages` find it |
+| `WHISPER_MODEL` | — | Set: `WHISPER_URL` is an OpenAI-compatible server and this model is sent to `/v1/audio/transcriptions` (e.g. `voxtral-mini-latest` behind a proxy that adds the Mistral key); unset: whisper.cpp's `/inference` |
 | `WHISPER_WAIT_S` / `WHISPER_TIMEOUT_S` | `10` / `180` | How long a call waits for the transcript / per-run limit |
 | `WHATSAPP_LOG_LEVEL` | `info` | Log level of the WhatsApp library only |
 | `WHATSAPP_LOG` | — | Full [`env_logger`](https://docs.rs/env_logger) filter; overrides the level above. At `info` the message log has only direction, id, kind and size; for sender and content use `WHATSAPP_LOG=info,whatsapp_mcp=debug` |
@@ -93,6 +98,10 @@ deployments keep working.
 
 ## MCP tools
 
+- **pair**: link the server to WhatsApp: the QR code as a PNG image, or an 8-character code with
+  `phone_number` (asked again while valid, the same code); says so and changes nothing when
+  already paired; after a logout it sets the dead session aside (`whatsapp-rs.db.logged-out-<time>`,
+  kept) and starts a new one. Hidden in read-only mode
 - **search_contacts**: contacts by name or phone number
 - **search_messages**: best matches first, by meaning (embeddings) and by words (SQLite FTS5),
   merged by reciprocal rank; full-text only when no embedding server is set; each message is
@@ -163,6 +172,13 @@ curl -X POST localhost:8080/api/download -H 'Content-Type: application/json' \
 ```
 
 Both answer `{"success": bool, "message": string}`; `/api/download` adds `filename` and `path`.
+
+`GET /api/status` answers `{"state": ..., "paired": bool}`, where `state` is `paired`,
+`paired_reconnecting`, `waiting_for_pairing`, `starting`, `stopped` or `logged_out`. The image's
+`healthcheck` command reads it: the container is healthy while the device is paired, reconnecting
+included, and unhealthy when someone has to act (never paired, logged out, stopped), so a logout
+shows up in `docker ps` instead of hiding behind a server that still answers. Unhealthy means
+"needs a human", not "restart me": do not wire it to an auto-restarter.
 
 ## Security
 

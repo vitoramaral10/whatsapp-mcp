@@ -1,4 +1,5 @@
-//! Voice-note transcription through a whisper.cpp server.
+//! Voice-note transcription through a whisper.cpp server (`/inference`) or, with a
+//! model name, an OpenAI-compatible `/v1/audio/transcriptions` (Mistral's Voxtral).
 //!
 //! One run can take longer than an MCP client's per-call timeout, so it runs in
 //! the background and the text is saved as the text of the message, where the
@@ -30,6 +31,8 @@ type Job = watch::Receiver<Option<Outcome>>;
 
 pub struct Transcriber {
     url: String,
+    /// Set: the OpenAI-compatible endpoint with this model; unset: whisper.cpp's /inference.
+    model: Option<String>,
     store: Arc<Store>,
     wait: Duration,
     http: reqwest::Client,
@@ -39,9 +42,9 @@ pub struct Transcriber {
 }
 
 impl Transcriber {
-    pub fn new(url: String, store: Arc<Store>, wait: Duration, timeout: Duration) -> Arc<Self> {
+    pub fn new(url: String, model: Option<String>, store: Arc<Store>, wait: Duration, timeout: Duration) -> Arc<Self> {
         let http = reqwest::Client::builder().timeout(timeout).build().expect("http client");
-        Arc::new(Self { url, store, wait, http, jobs: Mutex::new(HashMap::new()), slot: Arc::new(Semaphore::new(1)) })
+        Arc::new(Self { url, model, store, wait, http, jobs: Mutex::new(HashMap::new()), slot: Arc::new(Semaphore::new(1)) })
     }
 
     /// The transcript of voice note `id` of `chat_jid`, stored at `file`.
@@ -97,11 +100,15 @@ impl Transcriber {
             .await?
             .context("failed to convert audio to wav")?;
         let form = reqwest::multipart::Form::new()
-            .part("file", reqwest::multipart::Part::bytes(wav).file_name("audio.wav").mime_str("audio/wav")?)
-            .text("response_format", "json");
+            .part("file", reqwest::multipart::Part::bytes(wav).file_name("audio.wav").mime_str("audio/wav")?);
+        // Both answer {"text": ...}.
+        let (path, form) = match &self.model {
+            Some(model) => ("v1/audio/transcriptions", form.text("model", model.clone())),
+            None => ("inference", form.text("response_format", "json")),
+        };
         let resp = self
             .http
-            .post(format!("{}/inference", self.url.trim_end_matches('/')))
+            .post(format!("{}/{path}", self.url.trim_end_matches('/')))
             .multipart(form)
             .send()
             .await
@@ -136,7 +143,7 @@ mod tests {
         store
             .store_message("V", "55@s.whatsapp.net", "55", "", Utc::now(), false, &Media { kind: "audio".into(), ..Default::default() })
             .unwrap();
-        let t = Transcriber::new("http://127.0.0.1:9".into(), Arc::clone(&store), wait, Duration::from_secs(1));
+        let t = Transcriber::new("http://127.0.0.1:9".into(), None, Arc::clone(&store), wait, Duration::from_secs(1));
         (store, t, dir.join("a.ogg"))
     }
 
@@ -174,13 +181,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_name_uses_the_openai_endpoint_and_sends_the_model() {
+        use axum::{Router, body::Bytes, routing::post};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("messages.db")).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(|body: Bytes| async move {
+                let body = String::from_utf8_lossy(&body);
+                let ok = body.contains("name=\"model\"") && body.contains("voxtral-mini-latest") && body.contains("name=\"file\"");
+                axum::Json(serde_json::json!({ "text": if ok { " oi, tudo bem? " } else { "wrong request" } }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let t = Transcriber::new(url, Some("voxtral-mini-latest".into()), store, Duration::from_secs(5), Duration::from_secs(5));
+        let f = dir.path().join("a.wav");
+        std::fs::write(&f, crate::audio::to_wav(&crate::audio::Pcm { rate: 16_000, samples: vec![0.0; 1600] })).unwrap();
+        assert_eq!(t.transcription("V", "55@s.whatsapp.net", &f).await, Outcome::Text("oi, tudo bem?".into()));
+    }
+
+    #[tokio::test]
     async fn a_whisper_server_that_never_answers_fails_the_note() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("messages.db")).unwrap());
         // Accepts the connection (the kernel does) but never replies.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", silent.local_addr().unwrap());
-        let t = Transcriber::new(url, store, Duration::from_secs(5), Duration::from_millis(300));
+        let t = Transcriber::new(url, None, store, Duration::from_secs(5), Duration::from_millis(300));
         let f = dir.path().join("a.wav");
         std::fs::write(&f, crate::audio::to_wav(&crate::audio::Pcm { rate: 16_000, samples: vec![0.0; 1600] })).unwrap();
         assert!(matches!(t.transcription("V", "55@s.whatsapp.net", &f).await, Outcome::Error(_)));

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{TimeZone, Utc};
@@ -19,7 +20,12 @@ use crate::{audio, extract, media};
 pub struct Wa {
     pub store: Arc<Store>,
     pub store_dir: PathBuf,
-    client: OnceLock<Arc<Client>>,
+    /// Replaced when the session is started again (re-pairing after a logout).
+    client: RwLock<Option<Arc<Client>>>,
+    pairing: Mutex<Pairing>,
+    /// Asks main's supervisor for a fresh client; `archive_session` says whether to set the old session aside.
+    pub restart: tokio::sync::Notify,
+    archive_session: std::sync::atomic::AtomicBool,
     /// Groups whose subject was already asked for this run.
     groups_tried: Mutex<HashSet<String>>,
     /// The chat JID of each live message someone else sent, for the MCP resource subscriptions.
@@ -31,14 +37,17 @@ impl Wa {
         Arc::new(Self {
             store,
             store_dir,
-            client: OnceLock::new(),
+            client: RwLock::new(None),
+            pairing: Mutex::new(Pairing::default()),
+            restart: tokio::sync::Notify::new(),
+            archive_session: std::sync::atomic::AtomicBool::new(false),
             groups_tried: Mutex::new(HashSet::new()),
             incoming: tokio::sync::broadcast::channel(256).0,
         })
     }
 
-    fn client(&self) -> Result<&Arc<Client>> {
-        self.client.get().ok_or_else(|| anyhow!("WhatsApp client is not started"))
+    fn client(&self) -> Result<Arc<Client>> {
+        self.client.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("WhatsApp client is not started"))
     }
 
     /// Builds the client and starts it in the background. The handle resolves
@@ -50,6 +59,7 @@ impl Wa {
             .await
             .map_err(|e| anyhow!("open session store {}: {e}", session_db.display()))?;
         let this = Arc::clone(self);
+        let qr_this = Arc::clone(self);
         let mut builder = Bot::builder().with_backend(backend);
         if let Some(phone) = pair_phone {
             builder = builder.with_pair_code(whatsapp_rust::pair_code::PairCodeOptions { phone_number: phone, ..Default::default() });
@@ -58,7 +68,11 @@ impl Wa {
             .on_pair_code(|code, ttl| async move {
                 println!("\nPairing code (valid {}s): {code}\nWhatsApp > Linked devices > Link with phone number\n", ttl.as_secs())
             })
-            .on_qr_code(|code, ttl| async move { print_qr(&code, ttl) })
+            .on_qr_code(move |code, ttl| {
+                // Kept for the pair tool, which hands the latest one out as an image.
+                qr_this.lock_pairing().qr = Some((code.clone(), Instant::now() + ttl));
+                async move { print_qr(&code, ttl) }
+            })
             .on_event(move |ev, _client| {
                 let this = Arc::clone(&this);
                 async move { this.on_event(&ev).await }
@@ -66,7 +80,8 @@ impl Wa {
             .build()
             .await
             .map_err(|e| anyhow!("start WhatsApp client: {e}"))?;
-        let _ = self.client.set(bot.client());
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = Some(bot.client());
+        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Pairing::default();
         Ok(bot.spawn())
     }
 
@@ -117,8 +132,18 @@ impl Wa {
                 let chat = self.canonical(&u.jid).await;
                 self.store_read(&chat, u.timestamp);
             }
-            Event::LoggedOut(l) => warn!("device logged out ({:?}); restart and scan the QR code again", l.reason),
-            Event::PairSuccess(_) => info!("paired successfully"),
+            // A locked account may unlock: its session is kept, not set aside.
+            Event::LoggedOut(l) if l.reason == whatsapp_rust::wacore::types::events::ConnectFailureReason::AccountLocked => {
+                warn!("WhatsApp account locked; the session is kept, the pair tool reconnects it later");
+            }
+            Event::LoggedOut(l) => {
+                warn!("device logged out ({:?}); pair again with the pair tool", l.reason);
+                self.lock_pairing().logged_out = true;
+            }
+            Event::PairSuccess(_) => {
+                info!("paired successfully");
+                self.lock_pairing().qr = None;
+            }
             _ => {}
         }
     }
@@ -444,9 +469,9 @@ impl Wa {
                 }),
                 ..Default::default()
             },
-            Some(f) => self.media_message(client, text, f, voice, context).await?,
+            Some(f) => self.media_message(&client, text, f, voice, context).await?,
         };
-        let id = self.deliver(client, to, &chat, msg, text).await?;
+        let id = self.deliver(&client, to, &chat, msg, text).await?;
         Ok(format!("Message sent to {recipient} (message ID: {id})"))
     }
 
@@ -472,7 +497,7 @@ impl Wa {
             }),
             ..Default::default()
         };
-        let id = self.deliver(client, to, &chat, msg, title).await?;
+        let id = self.deliver(&client, to, &chat, msg, title).await?;
         Ok(format!("Option \"{title}\" chosen in {recipient} (message ID: {id})"))
     }
 
@@ -561,11 +586,126 @@ impl Wa {
         Ok(format!("{} messages marked as read in {recipient}", unread.len()))
     }
 
+    fn lock_pairing(&self) -> std::sync::MutexGuard<'_, Pairing> {
+        self.pairing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Where pairing stands, for the pair tool and the health check.
+    pub fn pair_state(&self) -> PairState {
+        let p = self.lock_pairing();
+        self.state_of(&p)
+    }
+
+    fn state_of(&self, p: &Pairing) -> PairState {
+        let now = Instant::now();
+        if p.restarting {
+            return PairState::Starting;
+        }
+        if p.logged_out {
+            return PairState::LoggedOut;
+        }
+        let client = self.client().ok();
+        // Paired is the persisted identity, not the connection: a paired session that is
+        // reconnecting (backoff after a 429 can take minutes) is still paired.
+        if let Some(c) = &client
+            && let Some(pn) = c.pn()
+        {
+            if p.stopped {
+                return PairState::Stopped;
+            }
+            return PairState::Paired { connected: c.is_logged_in() && c.is_connected(), phone: pn.user.to_string() };
+        }
+        if p.stopped {
+            return PairState::Stopped;
+        }
+        if let Some((code, until)) = &p.qr
+            && *until > now
+        {
+            return PairState::WaitingQr { code: code.clone(), valid_for: *until - now };
+        }
+        // A phone code being typed keeps the connection: no restart under it.
+        if let Some((code, until)) = &p.phone_code
+            && *until > now
+        {
+            return PairState::CodePending { code: code.clone(), valid_for: *until - now };
+        }
+        match &p.qr {
+            // WhatsApp hands out a handful of codes per connection, then drops it.
+            Some(_) => PairState::QrExpired,
+            None => PairState::Starting,
+        }
+    }
+
+    /// An 8-character code to type on the phone (Linked devices → Link with phone number),
+    /// asked of the client that is waiting to be paired. Kept, so asking again while it is
+    /// still valid shows the same code instead of a refusal.
+    pub async fn pair_code(&self, phone: &str) -> Result<(String, Duration)> {
+        if let PairState::CodePending { code, valid_for } = self.pair_state() {
+            return Ok((code, valid_for));
+        }
+        let phone: String = phone.chars().filter(char::is_ascii_digit).collect();
+        if phone.len() < 8 {
+            bail!("phone_number needs the country code and the number, digits only (e.g. 5543999999999)");
+        }
+        let client = self.client()?;
+        let code = client
+            .pair_with_code(whatsapp_rust::pair_code::PairCodeOptions { phone_number: phone, ..Default::default() })
+            .await
+            .map_err(|e| anyhow!("WhatsApp refused the pairing code: {e}"))?;
+        self.lock_pairing().phone_code = Some((code.clone(), Instant::now() + PHONE_CODE_VALIDITY));
+        Ok((code, PHONE_CODE_VALIDITY))
+    }
+
+    /// Asks main's supervisor for a new client when the current one cannot pair or connect:
+    /// logged out (the session is set aside first), stopped, or out of QR codes. Decided and
+    /// claimed under the pairing lock, so concurrent callers start one client, not one each.
+    /// False when there is nothing to restart or another caller already did.
+    pub fn claim_restart(&self) -> bool {
+        let mut p = self.lock_pairing();
+        let archive = match self.state_of(&p) {
+            PairState::LoggedOut => true,
+            PairState::Stopped | PairState::QrExpired => false,
+            _ => return false,
+        };
+        p.restarting = true;
+        drop(p);
+        if archive {
+            self.archive_session.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.restart.notify_one();
+        true
+    }
+
+    /// The supervisor saw the client stop, or could not start a new one.
+    pub fn mark_stopped(&self) {
+        let mut p = self.lock_pairing();
+        p.stopped = true;
+        p.restarting = false;
+    }
+
+    /// Lets go of the client before its session files are moved, so nothing writes to them.
+    pub fn drop_client(&self) {
+        *self.client.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    pub fn set_pairing_for_test(&self, qr: Option<(&str, Duration)>, logged_out: bool, stopped: bool) {
+        let mut p = self.lock_pairing();
+        p.qr = qr.map(|(c, ttl)| (c.to_string(), Instant::now() + ttl));
+        p.logged_out = logged_out;
+        p.stopped = stopped;
+    }
+
+    /// Whether the restart asked for sets the session aside; read once by the supervisor.
+    pub fn take_archive_request(&self) -> bool {
+        self.archive_session.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn is_connected(&self) -> bool {
         self.client().is_ok_and(|c| c.is_connected())
     }
 
-    fn connected(&self) -> Result<&Arc<Client>> {
+    fn connected(&self) -> Result<Arc<Client>> {
         let client = self.client()?;
         if !client.is_connected() {
             bail!("Not connected to WhatsApp");
@@ -575,7 +715,7 @@ impl Wa {
 
     /// The client, the JID to send to and the stored chat of a message of
     /// ours: WhatsApp would refuse the edit of anyone else's message anyway.
-    async fn own_message(&self, recipient: &str, id: &str, text_only: bool) -> Result<(&Arc<Client>, Jid, String)> {
+    async fn own_message(&self, recipient: &str, id: &str, text_only: bool) -> Result<(Arc<Client>, Jid, String)> {
         let client = self.connected()?;
         let to = recipient_jid(recipient)?;
         let chat = self.canonical(&to).await.to_string();
@@ -895,6 +1035,56 @@ fn mentions(text: &str) -> Vec<String> {
             (8..=15).contains(&digits.len()).then(|| format!("{digits}@s.whatsapp.net"))
         })
         .collect()
+}
+
+/// How long WhatsApp honours a phone pairing code (wacore's PAIR_CODE_VALIDITY_SECS).
+const PHONE_CODE_VALIDITY: Duration = Duration::from_secs(180);
+
+/// Pairing as the events and the supervisor report it; reset by every client start.
+#[derive(Default)]
+struct Pairing {
+    /// The latest QR payload and when it stops being valid.
+    qr: Option<(String, Instant)>,
+    /// The phone code handed out and when it stops being valid.
+    phone_code: Option<(String, Instant)>,
+    /// WhatsApp logged this device out: the session cannot connect again.
+    logged_out: bool,
+    /// The client's run loop ended (logout, replaced by another session, out of QR codes...).
+    stopped: bool,
+    /// A restart was claimed and the new client is not up yet.
+    restarting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairState {
+    /// Linked; `connected` is false while it reconnects.
+    Paired { connected: bool, phone: String },
+    /// Not linked yet: this QR code is on offer.
+    WaitingQr { code: String, valid_for: Duration },
+    /// Not linked; a phone code was handed out and is still valid.
+    CodePending { code: String, valid_for: Duration },
+    /// Not linked, and the codes of this connection ran out: a new connection brings more.
+    QrExpired,
+    /// The client stopped without a logout (replaced by another session, a failed connect):
+    /// the session is still good, a new client picks it up.
+    Stopped,
+    /// Connecting: no QR code yet, or a paired session still logging in.
+    Starting,
+    /// Logged out by WhatsApp: pairing again needs a new session.
+    LoggedOut,
+}
+
+impl PairState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PairState::Paired { connected: true, .. } => "paired",
+            PairState::Paired { connected: false, .. } => "paired_reconnecting",
+            PairState::WaitingQr { .. } | PairState::CodePending { .. } | PairState::QrExpired => "waiting_for_pairing",
+            PairState::Stopped => "stopped",
+            PairState::Starting => "starting",
+            PairState::LoggedOut => "logged_out",
+        }
+    }
 }
 
 fn print_qr(code: &str, ttl: std::time::Duration) {

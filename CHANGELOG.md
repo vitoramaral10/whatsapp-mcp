@@ -6,6 +6,18 @@ and versions follow [Semantic Versioning](https://semver.org).
 ## [Unreleased]
 
 ### Added
+- `WHISPER_MODEL`: transcribes through an OpenAI-compatible `/v1/audio/transcriptions` with that
+  model (Mistral's Voxtral, for one) instead of whisper.cpp's `/inference`. Unset, nothing changes.
+- Tool `pair`: pairs from any MCP client, no log needed. Returns the current QR code as a PNG image
+  block (1-bit, ~20 KB, encoded without new dependencies) or, with `phone_number`, an 8-character
+  pairing code (the same one while it is valid). Already paired: changes nothing. Logged out:
+  sets the session aside (`<session>.logged-out-<time>`, with its -wal and -shm, moved before the
+  database) and starts a new client in the same process; a locked account keeps its session. A
+  client stopped otherwise (replaced, out of QR codes) gets a new client on the same session.
+  Concurrent calls start one client. Paired means the stored identity, so a session in a long
+  reconnect backoff is never restarted. Hidden in read-only mode.
+- `GET /api/status` on the REST API: the pairing state (`paired`, `paired_reconnecting`,
+  `waiting_for_pairing`, `starting`, `stopped`, `logged_out`).
 - MCP Apps (`io.modelcontextprotocol/ui`, 2026-01-26): new read tool `show_list_menu` returns a bot
   list menu's options with their ids. For a client that declares `text/html;profile=mcp-app`, the
   tool points (`_meta.ui.resourceUri`) at `ui://whatsapp-mcp/list-menu`, a self-contained screen
@@ -67,6 +79,10 @@ and versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 - Message logs: at `info` they carry only direction, id, kind and size; sender, chat, content (including edits and reactions), downloaded file paths and renamed chat names moved to `debug`, and warnings no longer name the chat or contact.
+- The `healthcheck` command reads `/api/status` and fails unless the device is paired (reconnecting
+  counts as paired): a logged-out bridge used to stay healthy because only the MCP port was checked.
+- A stopped client no longer waits for a container restart: the process keeps serving the history
+  and the `pair` tool starts a new client.
 - Outside Docker the listeners bind `127.0.0.1` by default instead of `0.0.0.0` (MCP 2026-07-28: a
   local server should not take every interface); set `MCP_HOST=0.0.0.0` to reach it from other
   machines. The Docker image sets `MCP_HOST=0.0.0.0` itself, so containers work as before.

@@ -8,6 +8,7 @@ mod extract;
 mod mcp;
 mod media;
 mod prompts;
+mod qr;
 mod skills;
 mod store;
 mod tasks;
@@ -21,7 +22,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use log::{error, info, warn};
 use rmcp::transport::streamable_http_server::{StreamableHttpService, session::local::LocalSessionManager};
 use serde::Deserialize;
@@ -49,9 +55,7 @@ fn env_secs(name: &str, default: f64) -> Duration {
 fn main() -> Result<()> {
     // `whatsapp-mcp healthcheck`: the image has no shell or curl.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        let port = env("MCP_PORT", "8000");
-        let ok = std::net::TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse()?, Duration::from_secs(3)).is_ok();
-        std::process::exit(if ok { 0 } else { 1 });
+        std::process::exit(if healthy() { 0 } else { 1 });
     }
     env_logger::Builder::new()
         .parse_filters(&env("WHATSAPP_LOG", &format!("info,whatsapp_rust={}", env("WHATSAPP_LOG_LEVEL", "info").to_lowercase())))
@@ -92,12 +96,22 @@ async fn run() -> Result<()> {
 
     let wa = wa::Wa::new(Arc::clone(&store), store_dir.clone());
     let pair_phone = Some(env("WHATSAPP_PAIR_PHONE", "")).filter(|p| !p.is_empty());
-    let mut bot = wa.start(&store_dir.join(env("WHATSAPP_SESSION_DB", "whatsapp-rs.db")), pair_phone).await?;
+    let session_db = store_dir.join(env("WHATSAPP_SESSION_DB", "whatsapp-rs.db"));
+    let bot = wa.start(&session_db, pair_phone).await?;
     lock_down(&store_dir);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let supervisor = tokio::spawn(supervise(Arc::clone(&wa), session_db, bot, Arc::clone(&stop)));
 
     let whisper = env("WHISPER_URL", "");
     let transcriber = (!whisper.is_empty()).then(|| {
-        transcribe::Transcriber::new(whisper, Arc::clone(&store), env_secs("WHISPER_WAIT_S", 10.0), env_secs("WHISPER_TIMEOUT_S", 180.0))
+        let model = Some(env("WHISPER_MODEL", "")).filter(|m| !m.is_empty());
+        transcribe::Transcriber::new(
+            whisper,
+            model,
+            Arc::clone(&store),
+            env_secs("WHISPER_WAIT_S", 10.0),
+            env_secs("WHISPER_TIMEOUT_S", 180.0),
+        )
     });
     if let Some(t) = &transcriber {
         tokio::spawn(transcribe_incoming(Arc::clone(t), Arc::clone(&wa), Arc::clone(&store)));
@@ -150,7 +164,11 @@ async fn run() -> Result<()> {
         None => warn!("MCP_AUTH_TOKEN is not set: anyone who reaches the MCP port can read the history and send as this account"),
     }
     let mcp_app = mcp::require_bearer(Router::new().nest_service("/mcp", mcp_service), token);
-    let api_app = Router::new().route("/api/send", post(api_send)).route("/api/download", post(api_download)).with_state(Arc::clone(&ctx));
+    let api_app = Router::new()
+        .route("/api/status", get(api_status))
+        .route("/api/send", post(api_send))
+        .route("/api/download", post(api_download))
+        .with_state(Arc::clone(&ctx));
 
     info!("MCP on http://{mcp_addr}/mcp, REST API on http://{api_addr}/api");
     let mcp_listener = tokio::net::TcpListener::bind(mcp_addr).await?;
@@ -166,28 +184,106 @@ async fn run() -> Result<()> {
         info!("upload URLs on http://{addr}/upload, handed out as {}/upload", env("WHATSAPP_UPLOAD_URL", "").trim_end_matches('/'));
         axum::serve(listener, upload::router(Arc::clone(&ctx))).await.context("upload server stopped")
     };
-    // A logged-out session fails again on every restart, so a stopped client
-    // keeps the history tools serving instead of exiting into a restart loop.
-    let client_stopped = async {
-        (&mut bot).await;
-        error!(
-            "WhatsApp client stopped (logged out or replaced by another session); history stays readable, but to send again delete the session database and pair again"
-        );
-        std::future::pending::<()>().await
-    };
     let served = tokio::select! {
         r = axum::serve(mcp_listener, mcp_app) => r.context("MCP server stopped"),
         r = axum::serve(api_listener, api_app) => r.context("REST API stopped"),
         r = upload_server => r,
-        () = client_stopped => unreachable!(),
         _ = stop_signal() => {
             info!("shutting down");
             Ok(())
         }
     };
-    // Flushes the device snapshot, pending receipts and message secrets.
-    bot.shutdown().await;
+    stop.notify_one();
+    if let Err(e) = supervisor.await {
+        error!("WhatsApp supervisor failed: {e}");
+    }
     served
+}
+
+enum ClientEvent {
+    Stopped,
+    Restart,
+    Stop,
+}
+
+/// Owns the WhatsApp client for the life of the process. A logged-out session
+/// fails again on every start, so a stopped client is not restarted on its own:
+/// the history tools keep serving, and the pair tool asks for a new client
+/// (`Wa::claim_restart`), with a logged-out session set aside first.
+async fn supervise(wa: Arc<wa::Wa>, session_db: PathBuf, first: whatsapp_rust::bot::BotHandle, stop: Arc<tokio::sync::Notify>) {
+    let mut bot = Some(first);
+    loop {
+        let event = match bot.as_mut() {
+            Some(b) => tokio::select! {
+                () = b => ClientEvent::Stopped,
+                () = wa.restart.notified() => ClientEvent::Restart,
+                () = stop.notified() => ClientEvent::Stop,
+            },
+            None => tokio::select! {
+                () = wa.restart.notified() => ClientEvent::Restart,
+                () = stop.notified() => ClientEvent::Stop,
+            },
+        };
+        // Flushes the device snapshot, pending receipts and message secrets.
+        if let Some(b) = bot.take() {
+            b.shutdown().await;
+        }
+        match event {
+            ClientEvent::Stop => return,
+            ClientEvent::Stopped => {
+                let out_of_codes = wa.pair_state() == wa::PairState::QrExpired;
+                wa.mark_stopped();
+                if out_of_codes {
+                    info!("WhatsApp stopped offering QR codes (none was scanned); the pair tool asks for new ones");
+                } else {
+                    error!(
+                        "WhatsApp client stopped (logged out or replaced by another session); history stays readable, the pair tool starts it again"
+                    );
+                }
+                continue;
+            }
+            ClientEvent::Restart => {}
+        }
+        if wa.take_archive_request() {
+            wa.drop_client();
+            if let Err(e) = archive_session(&session_db) {
+                // Starting now could open the new session beside the old one's WAL.
+                error!("setting the logged-out session aside failed, not starting a new one: {e:#}");
+                wa.mark_stopped();
+                continue;
+            }
+        }
+        match wa.start(&session_db, None).await {
+            Ok(b) => {
+                info!("WhatsApp client started again");
+                bot = Some(b);
+            }
+            Err(e) => {
+                error!("starting the WhatsApp client again failed: {e:#}");
+                wa.mark_stopped();
+            }
+        }
+        if let Some(dir) = session_db.parent() {
+            lock_down(dir);
+        }
+    }
+}
+
+/// Moves a dead session aside, so the next start pairs as a new device. Kept, not
+/// deleted: it is the only copy of those keys. The -wal and -shm go first and the
+/// database last, so a failure never leaves the old WAL beside a new database.
+fn archive_session(session_db: &std::path::Path) -> Result<()> {
+    let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    for suffix in ["-wal", "-shm", ""] {
+        let from = PathBuf::from(format!("{}{suffix}", session_db.display()));
+        if !from.exists() {
+            continue;
+        }
+        let to = PathBuf::from(format!("{}{suffix}.logged-out-{stamp}", session_db.display()));
+        std::fs::rename(&from, &to).with_context(|| format!("move {} aside", from.display()))?;
+        info!("session set aside: {}", to.display());
+    }
+    Ok(())
 }
 
 /// The store holds the session keys and the whole history: owner only. SQLite
@@ -213,6 +309,30 @@ async fn stop_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+}
+
+/// Healthy while the device is paired: a logged-out or never-paired bridge still
+/// answers the history tools, but someone has to pair it, so it shows as unhealthy.
+fn healthy() -> bool {
+    use std::io::{Read, Write};
+    let host = match env("WHATSAPP_API_HOST", &env("MCP_HOST", "127.0.0.1")).as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        h => h.to_string(),
+    };
+    let Ok(addr) = format!("{host}:{}", env("WHATSAPP_API_PORT", "8080")).parse::<SocketAddr>() else { return false };
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reply = String::new();
+    s.write_all(b"GET /api/status HTTP/1.0\r\nHost: localhost\r\n\r\n").is_ok()
+        && s.read_to_string(&mut reply).is_ok()
+        && reply.split_whitespace().nth(1) == Some("200")
+        && reply.contains("\"paired\":true")
+}
+
+/// Pairing state for the health check and for monitoring: no phone number, nothing to act on.
+async fn api_status(State(ctx): State<Arc<mcp::Ctx>>) -> Json<Value> {
+    let state = ctx.wa.pair_state();
+    Json(json!({"state": state.label(), "paired": matches!(state, wa::PairState::Paired { .. })}))
 }
 
 #[derive(Deserialize)]
