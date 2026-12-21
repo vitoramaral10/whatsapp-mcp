@@ -104,7 +104,14 @@ async fn run() -> Result<()> {
 
     let whisper = env("WHISPER_URL", "");
     let transcriber = (!whisper.is_empty()).then(|| {
-        transcribe::Transcriber::new(whisper, Arc::clone(&store), env_secs("WHISPER_WAIT_S", 10.0), env_secs("WHISPER_TIMEOUT_S", 180.0))
+        let model = Some(env("WHISPER_MODEL", "")).filter(|m| !m.is_empty());
+        transcribe::Transcriber::new(
+            whisper,
+            model,
+            Arc::clone(&store),
+            env_secs("WHISPER_WAIT_S", 10.0),
+            env_secs("WHISPER_TIMEOUT_S", 180.0),
+        )
     });
     if let Some(t) = &transcriber {
         tokio::spawn(transcribe_incoming(Arc::clone(t), Arc::clone(&wa), Arc::clone(&store)));

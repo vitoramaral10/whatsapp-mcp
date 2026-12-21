@@ -6,6 +6,8 @@ and versions follow [Semantic Versioning](https://semver.org).
 ## [Unreleased]
 
 ### Added
+- `WHISPER_MODEL`: transcribes through an OpenAI-compatible `/v1/audio/transcriptions` with that
+  model (Mistral's Voxtral, for one) instead of whisper.cpp's `/inference`. Unset, nothing changes.
 - Tool `pair`: pairs from any MCP client, no log needed. Returns the current QR code as a PNG image
   block (1-bit, ~20 KB, encoded without new dependencies) or, with `phone_number`, an 8-character
   pairing code (the same one while it is valid). Already paired: changes nothing. Logged out:
