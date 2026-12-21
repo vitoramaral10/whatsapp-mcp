@@ -94,7 +94,7 @@ impl Transcriber {
 
     async fn run(&self, file: &Path) -> Result<String> {
         let _slot = self.slot.acquire().await?;
-        let data = tokio::fs::read(file).await.with_context(|| format!("read {}", file.display()))?;
+        let data = tokio::fs::read(file).await.context("read the audio file")?;
         let ext = file.extension().and_then(|e| e.to_str()).map(str::to_owned);
         let wav = tokio::task::spawn_blocking(move || crate::audio::whisper_wav(&data, ext.as_deref()))
             .await?

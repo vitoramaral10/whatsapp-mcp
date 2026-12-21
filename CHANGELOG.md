@@ -78,6 +78,7 @@ and versions follow [Semantic Versioning](https://semver.org).
   get the same synchronous call as before.
 
 ### Changed
+- Message logs: at `info` they carry only direction, id, kind and size; sender, chat, content (including edits and reactions), downloaded file paths and renamed chat names moved to `debug`, and warnings no longer name the chat or contact.
 - The `healthcheck` command reads `/api/status` and fails unless the device is paired (reconnecting
   counts as paired): a logged-out bridge used to stay healthy because only the MCP port was checked.
 - A stopped client no longer waits for a container restart: the process keeps serving the history
