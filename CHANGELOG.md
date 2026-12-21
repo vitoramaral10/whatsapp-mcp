@@ -66,6 +66,7 @@ and versions follow [Semantic Versioning](https://semver.org).
   get the same synchronous call as before.
 
 ### Changed
+- Message logs: at `info` they carry only direction, id, kind and size; sender, chat, content (including edits and reactions), downloaded file paths and renamed chat names moved to `debug`, and warnings no longer name the chat or contact.
 - Outside Docker the listeners bind `127.0.0.1` by default instead of `0.0.0.0` (MCP 2026-07-28: a
   local server should not take every interface); set `MCP_HOST=0.0.0.0` to reach it from other
   machines. The Docker image sets `MCP_HOST=0.0.0.0` itself, so containers work as before.

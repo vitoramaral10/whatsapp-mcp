@@ -125,7 +125,7 @@ impl Wa {
 
     fn store_read(&self, chat: &Jid, at: chrono::DateTime<Utc>) {
         if let Err(e) = self.store.mark_read(&chat.to_string(), at) {
-            warn!("failed to store read mark of {chat}: {e:#}");
+            warn!("failed to store a read mark: {e:#}");
         }
     }
 
@@ -135,7 +135,7 @@ impl Wa {
         }
         let key = jid.to_non_ad().to_string();
         if let Err(e) = self.store.upsert_contact(&key, field, value) {
-            warn!("failed to store contact {key}: {e:#}");
+            warn!("failed to store a contact: {e:#}");
         }
         self.refresh_name(&jid.to_non_ad());
     }
@@ -147,7 +147,7 @@ impl Wa {
 
     fn put_lid(&self, lid: &str, pn: &str) {
         if let Err(e) = self.store.put_lid(lid, pn) {
-            warn!("failed to store LID mapping {lid} -> {pn}: {e:#}");
+            warn!("failed to store a LID mapping: {e:#}");
         }
     }
 
@@ -198,7 +198,7 @@ impl Wa {
             && !info.push_name.is_empty()
             && let Err(e) = self.store.upsert_contact(&sender_jid(&sender).to_string(), ContactField::PushName, &info.push_name)
         {
-            warn!("failed to store push name of {sender}: {e:#}");
+            warn!("failed to store a push name: {e:#}");
         }
 
         let change = extract::change(msg);
@@ -221,11 +221,10 @@ impl Wa {
             let _ = self.incoming.send(chat_jid.clone());
         }
         let dir = if info.source.is_from_me { "→" } else { "←" };
-        if media.kind.is_empty() {
-            info!("{dir} {sender}: {content}");
-        } else {
-            info!("{dir} {sender}: [{}: {}] {content}", media.kind, media.filename);
-        }
+        let (kind, size) = if media.kind.is_empty() { ("text", content.len() as u64) } else { (media.kind.as_str(), media.file_length) };
+        // Who and what go to debug only: the default log level keeps messages out of the container log.
+        info!("{dir} {} {kind} {size} bytes", info.id);
+        debug!("{dir} {} {sender} in {chat_jid}: [{}] {content}", info.id, media.filename);
         Ok(())
     }
 
@@ -253,7 +252,14 @@ impl Wa {
             }
         };
         if found {
-            info!("{change:?} in {chat_jid}");
+            let (kind, size) = match &change {
+                Change::Edit { text, .. } => ("edit", text.len()),
+                Change::Revoke { .. } => ("revoke", 0),
+                Change::React { .. } => ("reaction", 0),
+            };
+            let dir = if from_me { "→" } else { "←" };
+            info!("{dir} {id} {kind} of {target} {size} bytes");
+            debug!("{change:?} in {chat_jid}");
         } else {
             debug!("{change:?} in {chat_jid}: message {target} is not on file");
         }
@@ -272,7 +278,7 @@ impl Wa {
             {
                 let jid = self.canonical(&jid).await;
                 if let Err(e) = self.store.upsert_contact(&jid.to_string(), ContactField::PushName, name) {
-                    warn!("history sync: failed to store push name of {jid}: {e:#}");
+                    warn!("history sync: failed to store a push name: {e:#}");
                 }
             }
         }
@@ -283,7 +289,7 @@ impl Wa {
                 self.learn_lid(lid, pn);
             }
             let Ok(jid) = conv.id.parse::<Jid>() else {
-                warn!("history sync: bad chat JID {}", conv.id);
+                warn!("history sync: a conversation has a bad chat JID");
                 continue;
             };
             let chat = self.canonical(&jid).await;
@@ -324,12 +330,12 @@ impl Wa {
                     name = Some(self.chat_name(&chat, conv_name).await);
                 }
                 if let Err(e) = self.store.store_chat(&chat_jid, name.as_deref().unwrap_or_default(), ts) {
-                    warn!("history sync: failed to store chat {chat_jid}: {e:#}");
+                    warn!("history sync: failed to store a chat: {e:#}");
                     continue;
                 }
                 if let Some(change) = change {
                     if let Err(e) = self.apply(change, id, &chat_jid, &sender, ts, from_me) {
-                        warn!("history sync: failed to apply change {id} in {chat_jid}: {e:#}");
+                        warn!("history sync: failed to apply change {id}: {e:#}");
                     }
                     continue;
                 }
@@ -387,7 +393,7 @@ impl Wa {
         }
         for row in rows {
             if let Ok(true) = self.store.fill_chat_name(&row, &name) {
-                info!("chat name for {row} is now {name}");
+                debug!("chat name for {row} is now {name}");
             }
         }
     }
@@ -549,7 +555,7 @@ impl Wa {
             client.mark_as_read(&to, sender.as_ref(), &ids).await.map_err(|e| anyhow!("Error sending read receipts: {e:#}"))?;
         }
         if let Err(e) = client.chat_actions().mark_chat_as_read(&to, true, None).await {
-            warn!("chat {chat} read on the phone failed: {e:?}");
+            warn!("marking a chat read on the phone failed: {e:?}");
         }
         self.store.mark_read(&chat, Utc::now())?;
         Ok(format!("{} messages marked as read in {recipient}", unread.len()))
@@ -716,7 +722,8 @@ impl Wa {
         }
         .await;
         let len = saved?;
-        info!("downloaded {} media to {} ({len} bytes)", m.kind, path.display());
+        info!("downloaded {message_id} {} media ({len} bytes)", m.kind);
+        debug!("downloaded {message_id} to {}", path.display());
         Ok((m.kind, path))
     }
 
@@ -904,6 +911,72 @@ fn print_qr(code: &str, ttl: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keeps what the process logs, so a test can look for what must not be there.
+    struct Capture;
+    static LOGGED: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            LOGGED.lock().unwrap().push((r.level(), r.args().to_string()));
+        }
+        fn flush(&self) {}
+    }
+
+    #[tokio::test]
+    async fn info_logs_carry_no_sender_or_content() {
+        let _ = log::set_logger(&Capture);
+        log::set_max_level(log::LevelFilter::Debug);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("messages.db")).unwrap());
+        let wa = Wa::new(store, dir.path().to_path_buf());
+        let (phone, secret, edited) = ("5511977700001", "segredo-unico-w10", "segredo-editado-w10");
+        let jid: Jid = format!("{phone}@s.whatsapp.net").parse().unwrap();
+        let mut info = MessageInfo { id: "ID-W10".into(), ..Default::default() };
+        info.source.chat = jid.clone();
+        info.source.sender = jid.clone();
+        let msg = wa::Message { conversation: Some(secret.into()), ..Default::default() };
+        wa.on_message(&msg, &info).await.unwrap();
+        let change = extract::Change::Edit { id: "ID-W10".into(), text: edited.into() };
+        wa.apply(change, "ID-W10-E", &jid.to_string(), phone, Utc::now(), false).unwrap();
+
+        let logged = LOGGED.lock().unwrap();
+        for (level, line) in logged.iter().filter(|(l, _)| *l <= log::Level::Info) {
+            for leak in [secret, edited, phone] {
+                assert!(!line.contains(leak), "{level} log leaks {leak}: {line}");
+            }
+        }
+        assert!(logged.iter().any(|(l, t)| *l == log::Level::Info && t.contains("ID-W10")));
+        for seen in [secret, edited] {
+            assert!(logged.iter().any(|(l, t)| *l == log::Level::Debug && t.contains(seen)), "{seen} is not in the debug log");
+        }
+    }
+
+    #[test]
+    fn a_chat_renamed_from_its_contact_logs_no_phone_or_name_at_info() {
+        let _ = log::set_logger(&Capture);
+        log::set_max_level(log::LevelFilter::Debug);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("messages.db")).unwrap());
+        let wa = Wa::new(Arc::clone(&store), dir.path().to_path_buf());
+        let (phone, name) = ("5511966600002", "Contato-Unico-W10b");
+        let jid: Jid = format!("{phone}@s.whatsapp.net").parse().unwrap();
+        store.store_chat(&jid.to_string(), "", Utc::now()).unwrap();
+        store.upsert_contact(&jid.to_string(), ContactField::PushName, name).unwrap();
+        wa.refresh_name(&jid);
+
+        assert_eq!(store.contact_name(&jid.to_string()).as_deref(), Some(name));
+        let logged = LOGGED.lock().unwrap();
+        for (level, line) in logged.iter().filter(|(l, _)| *l <= log::Level::Info) {
+            for leak in [phone, name] {
+                assert!(!line.contains(leak), "{level} log leaks {leak}: {line}");
+            }
+        }
+        assert!(logged.iter().any(|(l, t)| *l == log::Level::Debug && t.contains(name)), "the rename is not in the debug log");
+    }
 
     #[test]
     fn list_rows_are_found_by_their_id_only_in_that_menu() {

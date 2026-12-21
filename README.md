@@ -85,8 +85,8 @@ Clients that only speak stdio can go through [`mcp-remote`](https://www.npmjs.co
 | `EMBED_URL` / `EMBED_MODEL` | — / `bge-m3` | OpenAI-compatible `/v1/embeddings` server (e.g. `llama-server --embedding`); enables the semantic half of `search_messages` |
 | `WHISPER_URL` | — | whisper.cpp server; voice notes of the last 3 days are transcribed as they arrive, and older ones when downloaded; the transcript is saved as the text of the message (`[transcription] ` prefix) so `list_messages` and `search_messages` find it |
 | `WHISPER_WAIT_S` / `WHISPER_TIMEOUT_S` | `10` / `180` | How long a call waits for the transcript / per-run limit |
-| `WHATSAPP_LOG_LEVEL` | `info` | Log level of the WhatsApp library |
-| `WHATSAPP_LOG` | — | Full [`env_logger`](https://docs.rs/env_logger) filter; overrides the level above |
+| `WHATSAPP_LOG_LEVEL` | `info` | Log level of the WhatsApp library only |
+| `WHATSAPP_LOG` | — | Full [`env_logger`](https://docs.rs/env_logger) filter; overrides the level above. At `info` the message log has only direction, id, kind and size; for sender and content use `WHATSAPP_LOG=info,whatsapp_mcp=debug` |
 
 The default store path keeps the layout of the lharries/whatsapp-mcp Go bridge, so existing
 deployments keep working.
